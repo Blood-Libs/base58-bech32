@@ -1,0 +1,1472 @@
+/// Bech32 (BIP-173), Bech32m (BIP-350), SegWit (BIP-173/350/341 Taproot), GF(32) field elements,
+/// and BCH syndrome-based error location, single-error correction, and erasure recovery.
+namespace base58_bech32
+
+/// Invalid sentinel byte returned by O(1) Bech32 decode lookup tables.
+priv const BECH32_INVALID: u8 = 255u8
+
+/// Maximum HRP length specified by BIP-173 (`83` ASCII characters).
+pub const MAX_HRP_LEN: u64 = 83u64
+
+/// Standard BIP-173 / BIP-350 / SegWit maximum encoded string length (`90` characters).
+pub const BECH32_MAX_LEN: u64 = 90u64
+
+/// Maximum BCH codeword length for Bech32/Bech32m error-correction guarantees (`1023` characters).
+pub const BECH32_CODE_LEN: u64 = 1023u64
+
+/// Number of characters in a Bech32 / Bech32m checksum (`6` GF(32) symbols = 30 bits).
+pub const BECH32_CHECKSUM_LEN: u64 = 6u64
+
+/// Official BIP-173 Bech32 checksum target residue (`1`).
+pub const BECH32_CONST: u32 = 1u32
+
+/// Official BIP-350 Bech32m checksum target residue (`0x2bc830a3`).
+pub const BECH32M_CONST: u32 = 0x2bc8_30a3u32
+
+/// Precomputed 32-entry branchless XOR table for the BIP-173/350 generator polynomial
+/// (`[0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]`).
+priv const POLYMOD_GEN_LUT: [u32; 32] = [
+    0x0000_0000u32, 0x3b6a_57b2u32, 0x2650_8e6du32, 0x1d3a_d9dfu32, 0x1ea1_19fau32, 0x25cb_4e48u32, 0x38f1_9797u32, 0x039b_c025u32,
+    0x3d42_33ddu32, 0x0628_646fu32, 0x1b12_bdb0u32, 0x2078_ea02u32, 0x23e3_2a27u32, 0x1889_7d95u32, 0x05b3_a44au32, 0x3ed9_f3f8u32,
+    0x2a14_62b3u32, 0x117e_3501u32, 0x0c44_ecdeu32, 0x372e_bb6cu32, 0x34b5_7b49u32, 0x0fdf_2cfbu32, 0x12e5_f524u32, 0x298f_a296u32,
+    0x1756_516eu32, 0x2c3c_06dcu32, 0x3106_df03u32, 0x0a6c_88b1u32, 0x09f7_4894u32, 0x329d_1f26u32, 0x2fa7_c6f9u32, 0x14cd_914bu32,
+]
+
+/// Lowercase Bech32 character set (`qpzry9x8gf2tvdw0s3jn54khce6mua7l`).
+priv const BECH32_ENCODE_LOWER: [u8; 32] = [
+    113u8, 112u8, 122u8, 114u8, 121u8, 57u8,  120u8, 56u8,
+    103u8, 102u8, 50u8,  116u8, 118u8, 100u8, 119u8, 48u8,
+    115u8, 51u8,  106u8, 110u8, 53u8,  52u8,  107u8, 104u8,
+    99u8,  101u8, 54u8,  109u8, 117u8, 97u8,  55u8,  108u8,
+]
+
+/// Uppercase Bech32 character set (`QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L`).
+priv const BECH32_ENCODE_UPPER: [u8; 32] = [
+    81u8, 80u8, 90u8, 82u8, 89u8, 57u8, 88u8, 56u8,
+    71u8, 70u8, 50u8, 84u8, 86u8, 68u8, 87u8, 48u8,
+    83u8, 51u8, 74u8, 78u8, 53u8, 52u8, 75u8, 72u8,
+    67u8, 69u8, 54u8, 77u8, 85u8, 65u8, 55u8, 76u8,
+]
+
+/// 256-byte case-insensitive Bech32 decode lookup table (`0..31`, else `255`).
+priv const BECH32_DECODE: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    15u8, 255u8, 10u8, 17u8, 21u8, 20u8, 26u8, 30u8, 7u8, 5u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 29u8, 255u8, 24u8, 13u8, 25u8, 9u8, 8u8, 23u8, 255u8, 18u8, 22u8, 31u8, 27u8, 19u8, 255u8,
+    1u8, 0u8, 3u8, 16u8, 11u8, 28u8, 12u8, 14u8, 6u8, 4u8, 2u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 29u8, 255u8, 24u8, 13u8, 25u8, 9u8, 8u8, 23u8, 255u8, 18u8, 22u8, 31u8, 27u8, 19u8, 255u8,
+    1u8, 0u8, 3u8, 16u8, 11u8, 28u8, 12u8, 14u8, 6u8, 4u8, 2u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+/// Discrete log table for GF(32) = GF(2)[x] / (x^5 + x^3 + 1), generator alpha = 2 (`Fe32.Z`).
+priv const GF32_LOG: [u8; 32] = [
+    0u8,  0u8,  1u8,  14u8, 2u8,  28u8, 15u8, 22u8,
+    3u8,  5u8,  29u8, 26u8, 16u8, 7u8,  23u8, 11u8,
+    4u8,  25u8, 6u8,  10u8, 30u8, 13u8, 27u8, 21u8,
+    17u8, 18u8, 8u8,  19u8, 24u8, 9u8,  12u8, 20u8,
+]
+
+/// Antilog (powers of alpha = 2) table in GF(32), period 31.
+priv const GF32_EXP: [u8; 31] = [
+    1u8,  2u8,  4u8,  8u8,  16u8, 9u8,  18u8, 13u8,
+    26u8, 29u8, 19u8, 15u8, 30u8, 21u8, 3u8,  6u8,
+    12u8, 24u8, 25u8, 27u8, 31u8, 23u8, 7u8,  14u8,
+    28u8, 17u8, 11u8, 22u8, 5u8,  10u8, 20u8,
+]
+
+@inline
+priv fn ascii_to_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b | 32u8 } else { b }
+}
+
+@inline
+priv fn ascii_to_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b & 223u8 } else { b }
+}
+
+@inline
+priv fn gf32_mul_u8(a: u8, b: u8) -> u8 {
+    if a == 0u8 || b == 0u8 {
+        return 0u8
+    }
+    let s: u64 = GF32_LOG[a.to_u64()].to_u64() + GF32_LOG[b.to_u64()].to_u64()
+    let idx: u64 = if s >= 31u64 { s - 31u64 } else { s }
+    GF32_EXP[idx]
+}
+
+@inline
+priv fn gf32_div_u8(a: u8, b: u8) -> u8 requires b != 0u8 {
+    if a == 0u8 {
+        return 0u8
+    }
+    let la: u64 = GF32_LOG[a.to_u64()].to_u64()
+    let lb: u64 = GF32_LOG[b.to_u64()].to_u64()
+    let idx: u64 = if la >= lb { la - lb } else { la + 31u64 - lb }
+    GF32_EXP[idx]
+}
+
+// --- Fe32: 5-bit GF(32) Field Element ---
+
+/// A 5-bit element of GF(32) (`0..=31`), matching the Bech32 symbol alphabet.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Fe32 {
+    priv val: u8,
+}
+
+/// GF(32) additive identity (`0` = `'q'`, SegWit witness version 0).
+pub const Fe32.Q: Fe32 = Fe32 { val: 0u8 }
+
+/// GF(32) multiplicative identity (`1` = `'p'`, SegWit witness version 1 / Taproot).
+pub const Fe32.P: Fe32 = Fe32 { val: 1u8 }
+
+/// GF(32) primitive generator (`2` = `'z'`).
+pub const Fe32.Z: Fe32 = Fe32 { val: 2u8 }
+
+impl std.Show for Fe32 {
+    fn show(x: Self, mut s: str) {
+        let ch: u8 = BECH32_ENCODE_LOWER[x.val.to_u64()]
+        if ch < 128u8 {
+            s.push_byte(ch)
+        }
+    }
+}
+
+/// Construct an `Fe32` from a 5-bit integer (`0..=31`).
+@inline
+pub fn Fe32.from_u8(v: u8) -> Fe32 fails { Bech32Error } {
+    if v >= 32u8 {
+        fail Bech32Error.InvalidFieldElement { value: v }
+    }
+    Fe32 { val: v }
+}
+
+/// Construct an `Fe32` from a Bech32 ASCII byte (case-insensitive).
+@inline
+pub fn Fe32.from_char(b: u8) -> Fe32 fails { Bech32Error } {
+    let v: u8 = BECH32_DECODE[b.to_u64()]
+    if v == BECH32_INVALID {
+        fail Bech32Error.InvalidChar { byte: b, index: 0u64 }
+    }
+    Fe32 { val: v }
+}
+
+/// Return the underlying 5-bit integer (`0..=31`).
+@inline
+pub fn Fe32.to_u8(f: Fe32) -> u8 {
+    f.val
+}
+
+/// Return the lowercase Bech32 ASCII byte for `f`.
+@inline
+pub fn Fe32.to_char_byte(f: Fe32) -> u8 {
+    BECH32_ENCODE_LOWER[f.val.to_u64()]
+}
+
+/// Return the uppercase Bech32 ASCII byte for `f`.
+@inline
+pub fn Fe32.to_upper_char_byte(f: Fe32) -> u8 {
+    BECH32_ENCODE_UPPER[f.val.to_u64()]
+}
+
+/// Addition (and subtraction) in GF(32): bitwise XOR.
+@inline
+pub fn Fe32.add(a: Fe32, b: Fe32) -> Fe32 {
+    Fe32 { val: a.val ^ b.val }
+}
+
+/// Multiplication in GF(32) via O(1) log/exp lookup tables.
+@inline
+pub fn Fe32.mul(a: Fe32, b: Fe32) -> Fe32 {
+    Fe32 { val: gf32_mul_u8(a.val, b.val) }
+}
+
+/// Division in GF(32); returns `.None` if `b == Fe32.Q` (division by zero).
+@inline
+pub fn Fe32.div(a: Fe32, b: Fe32) -> Option<Fe32> {
+    if b.val == 0u8 {
+        return .None
+    }
+    .Some(Fe32 { val: gf32_div_u8(a.val, b.val) })
+}
+
+/// Multiplicative inverse in GF(32); returns `.None` for `Fe32.Q`.
+@inline
+pub fn Fe32.inv(a: Fe32) -> Option<Fe32> {
+    if a.val == 0u8 {
+        return .None
+    }
+    .Some(Fe32 { val: gf32_div_u8(1u8, a.val) })
+}
+
+// --- Hrp: Validated Human-Readable Part (1..=83 ASCII 33..=126) ---
+
+/// Validated Bech32 Human-Readable Part (`1..=83` printable US-ASCII bytes `33..=126`, no mixed case).
+/// Implements case-insensitive `std.Eq`, `std.Ord`, and `std.Hash` while preserving original case on display.
+pub struct Hrp {
+    priv buf: [u8; 83],
+    priv len: u8,
+}
+
+/// Bitcoin mainnet HRP (`"bc"`).
+pub const Hrp.BC: Hrp = Hrp {
+    buf: [
+        98u8, 99u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,  0u8,  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,  0u8,  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,  0u8,  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,  0u8,  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,  0u8,  0u8,
+    ],
+    len: 2u8,
+}
+
+/// Bitcoin testnet / signet HRP (`"tb"`).
+pub const Hrp.TB: Hrp = Hrp {
+    buf: [
+        116u8, 98u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,   0u8,  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,   0u8,  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,   0u8,  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,   0u8,  0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,   0u8,  0u8,
+    ],
+    len: 2u8,
+}
+
+/// Bitcoin regtest HRP (`"bcrt"`).
+pub const Hrp.BCRT: Hrp = Hrp {
+    buf: [
+        98u8, 99u8, 114u8, 116u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,  0u8,  0u8,   0u8,   0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,  0u8,  0u8,   0u8,   0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,  0u8,  0u8,   0u8,   0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,  0u8,  0u8,   0u8,   0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8,  0u8,  0u8,
+    ],
+    len: 4u8,
+}
+
+impl std.Eq for Hrp {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.len != b.len {
+            return false
+        }
+        let n: u64 = a.len.to_u64()
+        for i in 0u64..n {
+            if ascii_to_lower(a.buf[i]) != ascii_to_lower(b.buf[i]) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl std.Ord for Hrp {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        let na: u64 = a.len.to_u64()
+        let nb: u64 = b.len.to_u64()
+        let m: u64 = if na < nb { na } else { nb }
+        for i in 0u64..m {
+            let ca: u8 = ascii_to_lower(a.buf[i])
+            let cb: u8 = ascii_to_lower(b.buf[i])
+            if ca < cb { return Ordering.Less }
+            if ca > cb { return Ordering.Greater }
+        }
+        if na < nb {
+            Ordering.Less
+        } else if na > nb {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    @inline
+    fn unordered(_v: Self) -> bool {
+        false
+    }
+}
+
+impl std.Hash for Hrp {
+    @overflow(wrap)
+    fn hash(v: Self) -> u64 {
+        let h: u64 = 14695981039346656037u64 ^ v.len.to_u64()
+        h = h * 1099511628211u64
+        let n: u64 = v.len.to_u64()
+        for i in 0u64..n {
+            h = (h ^ ascii_to_lower(v.buf[i]).to_u64()) * 1099511628211u64
+        }
+        h
+    }
+}
+
+impl std.Show for Hrp {
+    fn show(x: Self, mut s: str) {
+        let n: u64 = x.len.to_u64()
+        for i in 0u64..n {
+            let c: u8 = x.buf[i]
+            if c < 128u8 {
+                s.push_byte(c)
+            }
+        }
+    }
+}
+
+/// Parse and validate a Bech32 HRP from raw bytes (`1..=83` bytes in `33..=126`, no mixed case).
+pub fn Hrp.from_bytes(bytes: [u8]) -> Hrp fails { Bech32Error } {
+    if bytes.len == 0u64 {
+        fail Bech32Error.EmptyHrp
+    }
+    if bytes.len > MAX_HRP_LEN {
+        fail Bech32Error.HrpTooLong { found: bytes.len }
+    }
+    let buf: [u8; 83] = [0u8; 83]
+    let has_upper: bool = false
+    let has_lower: bool = false
+    for i in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b < 33u8 || b > 126u8 {
+            fail Bech32Error.InvalidHrpByte { byte: b, index: i }
+        }
+        if b >= 65u8 && b <= 90u8 {
+            if has_lower {
+                fail Bech32Error.MixedCase
+            }
+            has_upper = true
+        } else if b >= 97u8 && b <= 122u8 {
+            if has_upper {
+                fail Bech32Error.MixedCase
+            }
+            has_lower = true
+        }
+        buf[i] = b
+    }
+    Hrp { buf, len: bytes.len.to_u8() }
+}
+
+/// Parse and validate a Bech32 HRP from a string.
+pub fn Hrp.parse(s: str) -> Hrp fails { Bech32Error } {
+    let bytes: [u8] = s
+    Hrp.from_bytes(bytes)?
+}
+
+/// Length of the HRP in ASCII characters (`1..=83`).
+@inline
+pub fn Hrp.len(h: Hrp) -> u64 {
+    h.len.to_u64()
+}
+
+/// Return byte at `index` in the original parsed case (`index < h.len()`).
+@inline
+pub fn Hrp.byte_at(h: Hrp, index: u64) -> u8 requires index < h.len.to_u64() {
+    h.buf[index]
+}
+
+/// Return the HRP as an owned string preserving its original parsed case.
+pub fn Hrp.to_str(h: Hrp) -> str {
+    let n: u64 = h.len.to_u64()
+    let s: str = std.text.with_capacity(n)
+    for i in 0u64..n {
+        let c: u8 = h.buf[i]
+        if c < 128u8 {
+            s.push_byte(c)
+        }
+    }
+    s
+}
+
+/// Return the HRP normalized to lowercase ASCII.
+pub fn Hrp.to_lowercase(h: Hrp) -> str {
+    let n: u64 = h.len.to_u64()
+    let s: str = std.text.with_capacity(n)
+    for i in 0u64..n {
+        let c: u8 = ascii_to_lower(h.buf[i])
+        if c < 128u8 {
+            s.push_byte(c)
+        }
+    }
+    s
+}
+
+/// Return the HRP normalized to uppercase ASCII.
+pub fn Hrp.to_uppercase(h: Hrp) -> str {
+    let n: u64 = h.len.to_u64()
+    let s: str = std.text.with_capacity(n)
+    for i in 0u64..n {
+        let c: u8 = ascii_to_upper(h.buf[i])
+        if c < 128u8 {
+            s.push_byte(c)
+        }
+    }
+    s
+}
+
+/// Returns `true` if `h` matches Bitcoin mainnet (`"bc"`, case-insensitive).
+@inline
+pub fn Hrp.is_mainnet(h: Hrp) -> bool { h == Hrp.BC }
+
+/// Returns `true` if `h` matches Bitcoin testnet / signet (`"tb"`, case-insensitive).
+@inline
+pub fn Hrp.is_testnet(h: Hrp) -> bool { h == Hrp.TB }
+
+/// Returns `true` if `h` matches Bitcoin regtest (`"bcrt"`, case-insensitive).
+@inline
+pub fn Hrp.is_regtest(h: Hrp) -> bool { h == Hrp.BCRT }
+
+/// Returns `true` if `h` is a BIP-173 standard Bitcoin SegWit HRP (`"bc"` or `"tb"`).
+@inline
+pub fn Hrp.is_valid_segwit(h: Hrp) -> bool { h == Hrp.BC || h == Hrp.TB }
+
+// --- Checksum variants & decoded result types ---
+
+/// Bech32 checksum specification variant.
+@derive(Copy, Eq, Show)
+pub enum ChecksumVariant {
+    /// Original BIP-173 Bech32 checksum (constant `1`). Used for SegWit v0.
+    Bech32,
+    /// Amended BIP-350 Bech32m checksum (constant `0x2bc830a3`). Used for SegWit v1..=16 (Taproot+).
+    Bech32m,
+    /// No checksum appended or verified (6-character suffix omitted).
+    NoChecksum,
+}
+
+/// Target 30-bit BCH residue constant for `v` (`1` for Bech32, `0x2bc830a3` for Bech32m, `0` for NoChecksum).
+@inline
+pub fn ChecksumVariant.target_const(v: ChecksumVariant) -> u32 {
+    match v {
+        .Bech32 => BECH32_CONST,
+        .Bech32m => BECH32M_CONST,
+        .NoChecksum => 0u32,
+    }
+}
+
+/// Decoded Bech32/Bech32m message carrying 8-bit payload bytes.
+@derive(Eq)
+pub struct Bech32Decoded {
+    /// Validated human-readable part.
+    pub hrp: Hrp,
+    /// Detected or validated checksum variant.
+    pub variant: ChecksumVariant,
+    /// Decoded 8-bit payload bytes.
+    pub data: Vec<u8>,
+}
+
+/// Decoded Bech32/Bech32m message carrying raw 5-bit GF(32) field elements (excluding the 6-char checksum).
+@derive(Eq)
+pub struct Bech32FeDecoded {
+    /// Validated human-readable part.
+    pub hrp: Hrp,
+    /// Detected or validated checksum variant.
+    pub variant: ChecksumVariant,
+    /// Raw 5-bit field elements.
+    pub data: Vec<Fe32>,
+}
+
+/// Decoded BIP-173 / BIP-350 / BIP-341 Segregated Witness address.
+@derive(Eq)
+pub struct SegwitDecoded {
+    /// Human-readable part (e.g. `bc`, `tb`, `bcrt`).
+    pub hrp: Hrp,
+    /// Witness version (`0..=16`; `0` = Bech32, `1..=16` = Bech32m).
+    pub version: u8,
+    /// Witness program bytes (`20` or `32` bytes for v0; `2..=40` bytes for v1..=16).
+    pub program: Vec<u8>,
+}
+
+/// Single-character (or erasure) error localization result from BCH syndrome analysis.
+@derive(Copy, Eq, Show)
+pub struct ErrorLocation {
+    /// Byte offset of the erroneous character in the full Bech32 string.
+    pub str_index: u64,
+    /// Zero-based index from the end of the string (`0` is the last character).
+    pub from_end: u64,
+    /// ASCII byte present at `str_index`.
+    pub found_byte: u8,
+    /// Corrected ASCII byte matching the input string's letter case.
+    pub expected_byte: u8,
+    /// GF(32) error value added at this position (`found_fe ^ expected_fe`).
+    pub delta: Fe32,
+}
+
+// --- BCH polymod engine ---
+
+/// Advance the 30-bit BIP-173/350 BCH `polymod` state by one 5-bit symbol `v` (`0..=31`).
+/// Uses a branchless 32-entry LUT for optimal native LLVM and WASM32 throughput.
+@inline
+pub fn polymod_step(chk: u32, v: u8) -> u32 {
+    let top: u32 = chk >> 25u32
+    ((chk & 0x01ff_ffffu32) << 5u32) ^ v.to_u32() ^ POLYMOD_GEN_LUT[top.to_u64()]
+}
+
+/// Compute the BIP-173/350 BCH `polymod` over a sequence of 5-bit values (starting from initial state `1`).
+pub fn polymod(values: [u8]) -> u32 {
+    let chk: u32 = 1u32
+    for i in 0u64..values.len {
+        chk = polymod_step(chk, values[i])
+    }
+    chk
+}
+
+/// Feed an expanded lowercase HRP directly into a fresh BCH `polymod` state with zero allocations.
+@inline
+priv fn polymod_hrp(hrp: Hrp) -> u32 {
+    let chk: u32 = 1u32
+    let n: u64 = hrp.len.to_u64()
+    for i in 0u64..n {
+        chk = polymod_step(chk, ascii_to_lower(hrp.buf[i]) >> 5u8)
+    }
+    chk = polymod_step(chk, 0u8)
+    for i in 0u64..n {
+        chk = polymod_step(chk, ascii_to_lower(hrp.buf[i]) & 31u8)
+    }
+    chk
+}
+
+/// Finalize a Bech32/Bech32m checksum from running `chk` and write the 6 ASCII checksum bytes into `out`.
+@inline
+priv fn finish_checksum_into(chk_in: u32, variant: ChecksumVariant, uppercase: bool, mut out: Vec<u8>) {
+    if variant is .NoChecksum {
+        return
+    }
+    let chk: u32 = chk_in
+    for _ in 0u64..6u64 {
+        chk = polymod_step(chk, 0u8)
+    }
+    let final_mod: u32 = chk ^ variant.target_const()
+    let shift: u32 = 25u32
+    for i in 0u64..6u64 {
+        let idx: u64 = ((final_mod >> shift) & 31u32).to_u64()
+        let ch: u8 = if uppercase { BECH32_ENCODE_UPPER[idx] } else { BECH32_ENCODE_LOWER[idx] }
+        out.push(ch)
+        if i < 5u64 {
+            shift -= 5u32
+        }
+    }
+}
+
+// --- Bit-width conversion (8 <-> 5 bits with strict BIP-173 padding checks) ---
+
+/// Convert bit groups from `from_bits` (`1..=8`) to `to_bits` (`1..=8`), appending directly into `out`.
+/// When `pad` is `false`, strictly rejects excess trailing bits (`>= from_bits`) or non-zero padding bits.
+pub fn convert_bits_into(
+    data: [u8],
+    from_bits: u8,
+    to_bits: u8,
+    pad: bool,
+    mut out: Vec<u8>,
+) -> u64 fails { Bech32Error } {
+    if from_bits == 0u8 || from_bits > 8u8 || to_bits == 0u8 || to_bits > 8u8 {
+        fail Bech32Error.InvalidBitWidth { from_bits, to_bits }
+    }
+    let start_len: u64 = out.len()
+    let max_out: u64 = (data.len * from_bits.to_u64() + to_bits.to_u64() - 1u64) / to_bits.to_u64()
+    out.reserve(max_out)
+
+    let acc: u32 = 0u32
+    let bits: u8 = 0u8
+    let maxv: u32 = (1u32 << to_bits.to_u32()) - 1u32
+    let max_acc: u32 = (1u32 << (from_bits.to_u32() + to_bits.to_u32() - 1u32)) - 1u32
+
+    for i in 0u64..data.len {
+        let v: u8 = data[i]
+        if from_bits < 8u8 && (v >> from_bits) != 0u8 {
+            out.truncate(start_len)
+            fail Bech32Error.InvalidFieldElement { value: v }
+        }
+        acc = ((acc << from_bits.to_u32()) | v.to_u32()) & max_acc
+        bits += from_bits
+        while bits >= to_bits {
+            bits -= to_bits
+            out.push(((acc >> bits.to_u32()) & maxv).to_u8())
+        }
+    }
+
+    if pad {
+        if bits > 0u8 {
+            out.push(((acc << (to_bits - bits).to_u32()) & maxv).to_u8())
+        }
+    } else {
+        if bits >= from_bits {
+            out.truncate(start_len)
+            fail Bech32Error.InvalidPadding
+        }
+        if bits > 0u8 && ((acc << (to_bits - bits).to_u32()) & maxv) != 0u32 {
+            out.truncate(start_len)
+            fail Bech32Error.NonZeroPadding
+        }
+    }
+
+    out.len() - start_len
+}
+
+/// Convert bit groups from `from_bits` (`1..=8`) to `to_bits` (`1..=8`), returning a newly allocated `Vec<u8>`.
+pub fn convert_bits(data: [u8], from_bits: u8, to_bits: u8, pad: bool) -> Vec<u8> fails { Bech32Error } {
+    let out: Vec<u8> = []
+    let _ = convert_bits_into(data, from_bits, to_bits, pad, mut out)?
+    out
+}
+
+// --- Zero-temp-alloc Bech32 / Bech32m encoding ---
+
+/// Core streaming encoder: converts `data` (8-bit bytes) to 5-bit Bech32 symbols, updates `polymod`
+/// inline, and writes `hrp + '1' + data_chars + checksum` directly into `out`.
+pub fn bech32_encode_into(
+    hrp: Hrp,
+    data: [u8],
+    variant: ChecksumVariant,
+    uppercase: bool,
+    max_len: u64,
+    mut out: Vec<u8>,
+) -> u64 fails { Bech32Error } {
+    let fe_len: u64 = (data.len * 8u64 + 4u64) / 5u64
+    let chk_len: u64 = if variant is .NoChecksum { 0u64 } else { BECH32_CHECKSUM_LEN }
+    let total_len: u64 = hrp.len.to_u64() + 1u64 + fe_len + chk_len
+    if max_len > 0u64 && total_len > max_len {
+        fail Bech32Error.InvalidLength { found: total_len, max: max_len }
+    }
+
+    out.reserve(total_len)
+    let hn: u64 = hrp.len.to_u64()
+    for i in 0u64..hn {
+        let c: u8 = if uppercase { ascii_to_upper(hrp.buf[i]) } else { ascii_to_lower(hrp.buf[i]) }
+        out.push(c)
+    }
+    out.push(49u8) // '1'
+
+    let chk: u32 = if variant is .NoChecksum { 0u32 } else { polymod_hrp(hrp) }
+    let acc: u32 = 0u32
+    let bits: u8 = 0u8
+    for i in 0u64..data.len {
+        acc = (acc << 8u32) | data[i].to_u32()
+        bits += 8u8
+        while bits >= 5u8 {
+            bits -= 5u8
+            let sym: u8 = ((acc >> bits.to_u32()) & 31u32).to_u8()
+            if !(variant is .NoChecksum) {
+                chk = polymod_step(chk, sym)
+            }
+            let ch: u8 = if uppercase { BECH32_ENCODE_UPPER[sym.to_u64()] } else { BECH32_ENCODE_LOWER[sym.to_u64()] }
+            out.push(ch)
+        }
+    }
+    if bits > 0u8 {
+        let sym: u8 = ((acc << (5u8 - bits).to_u32()) & 31u32).to_u8()
+        if !(variant is .NoChecksum) {
+            chk = polymod_step(chk, sym)
+        }
+        let ch: u8 = if uppercase { BECH32_ENCODE_UPPER[sym.to_u64()] } else { BECH32_ENCODE_LOWER[sym.to_u64()] }
+        out.push(ch)
+    }
+
+    finish_checksum_into(chk, variant, uppercase, mut out)
+    total_len
+}
+
+/// Encode 8-bit `data` into a lowercase Bech32/Bech32m string enforcing the standard 90-char BIP-173/350 limit.
+pub fn bech32_encode(hrp: Hrp, data: [u8], variant: ChecksumVariant) -> str fails { Bech32Error } {
+    let buf: Vec<u8> = []
+    let _ = bech32_encode_into(hrp, data, variant, false, BECH32_MAX_LEN, mut buf)?
+    std.bytes.Bytes.from_vec(move buf).into_str() ?? ""
+}
+
+/// Encode 8-bit `data` into an uppercase Bech32/Bech32m string (e.g. for QR codes) enforcing the 90-char limit.
+pub fn bech32_encode_upper(hrp: Hrp, data: [u8], variant: ChecksumVariant) -> str fails { Bech32Error } {
+    let buf: Vec<u8> = []
+    let _ = bech32_encode_into(hrp, data, variant, true, BECH32_MAX_LEN, mut buf)?
+    std.bytes.Bytes.from_vec(move buf).into_str() ?? ""
+}
+
+/// Encode 8-bit `data` into a lowercase Bech32/Bech32m string without the 90-char cap (e.g. BOLT11, Nostr).
+pub fn bech32_encode_unchecked_length(hrp: Hrp, data: [u8], variant: ChecksumVariant) -> str fails { Bech32Error } {
+    let buf: Vec<u8> = []
+    let _ = bech32_encode_into(hrp, data, variant, false, 0u64, mut buf)?
+    std.bytes.Bytes.from_vec(move buf).into_str() ?? ""
+}
+
+/// Encode raw 5-bit `Fe32` field elements directly into `out`.
+pub fn bech32_encode_fe32_into(
+    hrp: Hrp,
+    data: [Fe32],
+    variant: ChecksumVariant,
+    uppercase: bool,
+    max_len: u64,
+    mut out: Vec<u8>,
+) -> u64 fails { Bech32Error } {
+    let chk_len: u64 = if variant is .NoChecksum { 0u64 } else { BECH32_CHECKSUM_LEN }
+    let total_len: u64 = hrp.len.to_u64() + 1u64 + data.len + chk_len
+    if max_len > 0u64 && total_len > max_len {
+        fail Bech32Error.InvalidLength { found: total_len, max: max_len }
+    }
+
+    out.reserve(total_len)
+    let hn: u64 = hrp.len.to_u64()
+    for i in 0u64..hn {
+        let c: u8 = if uppercase { ascii_to_upper(hrp.buf[i]) } else { ascii_to_lower(hrp.buf[i]) }
+        out.push(c)
+    }
+    out.push(49u8)
+
+    let chk: u32 = if variant is .NoChecksum { 0u32 } else { polymod_hrp(hrp) }
+    for i in 0u64..data.len {
+        let sym: u8 = data[i].val
+        if !(variant is .NoChecksum) {
+            chk = polymod_step(chk, sym)
+        }
+        let ch: u8 = if uppercase { BECH32_ENCODE_UPPER[sym.to_u64()] } else { BECH32_ENCODE_LOWER[sym.to_u64()] }
+        out.push(ch)
+    }
+
+    finish_checksum_into(chk, variant, uppercase, mut out)
+    total_len
+}
+
+/// Encode raw 5-bit `Fe32` symbols into a lowercase Bech32/Bech32m string (enforcing the 90-char limit).
+pub fn bech32_encode_fe32(hrp: Hrp, data: [Fe32], variant: ChecksumVariant) -> str fails { Bech32Error } {
+    let buf: Vec<u8> = []
+    let _ = bech32_encode_fe32_into(hrp, data, variant, false, BECH32_MAX_LEN, mut buf)?
+    std.bytes.Bytes.from_vec(move buf).into_str() ?? ""
+}
+
+// --- Decoding (strict BIP-173/350 & unchecked length for BOLT11/Nostr) ---
+
+/// Parsed structural metadata for a raw Bech32 string before checksum verification.
+priv struct ParsedParts {
+    priv hrp: Hrp,
+    priv data_start: u64,
+    priv data_len: u64,
+    priv is_upper: bool,
+}
+
+/// Validate overall framing, separator position, single-case rule, HRP bytes, and Bech32 data charset.
+priv fn parse_bech32_parts(bytes: [u8], max_len: u64) -> ParsedParts fails { Bech32Error } {
+    if max_len > 0u64 && bytes.len > max_len {
+        fail Bech32Error.InvalidLength { found: bytes.len, max: max_len }
+    }
+
+    let has_upper: bool = false
+    let has_lower: bool = false
+    let sep_found: bool = false
+    let sep_pos: u64 = 0u64
+
+    // Single pass right-to-left finds last '1', validates data charset, and checks mixed case.
+    let i: u64 = bytes.len
+    while i > 0u64 {
+        i -= 1u64
+        let b: u8 = bytes[i]
+        if !sep_found && b == 49u8 {
+            sep_found = true
+            sep_pos = i
+        } else if !sep_found {
+            if BECH32_DECODE[b.to_u64()] == BECH32_INVALID {
+                fail Bech32Error.InvalidChar { byte: b, index: i }
+            }
+        }
+        if b >= 65u8 && b <= 90u8 {
+            has_upper = true
+        } else if b >= 97u8 && b <= 122u8 {
+            has_lower = true
+        }
+    }
+
+    if has_upper && has_lower {
+        fail Bech32Error.MixedCase
+    }
+    if !sep_found {
+        fail Bech32Error.MissingSeparator
+    }
+
+    let hrp: Hrp = Hrp.from_bytes(bytes[0u64..sep_pos])?
+    let data_start: u64 = sep_pos + 1u64
+    let data_len: u64 = bytes.len - data_start
+    ParsedParts { hrp, data_start, data_len, is_upper: has_upper }
+}
+
+/// Compute the 30-bit BCH residue over `hrp` and already-validated Bech32 ASCII bytes `bytes[data_start..bytes.len]`.
+@inline
+priv fn compute_residue(hrp: Hrp, bytes: [u8], data_start: u64) -> u32 {
+    let chk: u32 = polymod_hrp(hrp)
+    for i in data_start..bytes.len {
+        chk = polymod_step(chk, BECH32_DECODE[bytes[i].to_u64()])
+    }
+    chk
+}
+
+/// Decode 5-bit `Fe32` symbols (auto-detecting Bech32 vs Bech32m) with configurable length cap (`0` = unlimited).
+priv fn decode_fe32_internal(s: str, max_len: u64, expected: Option<ChecksumVariant>) -> Bech32FeDecoded fails { Bech32Error } {
+    let bytes: [u8] = s
+    let ParsedParts { hrp, data_start, data_len, is_upper: _ } = parse_bech32_parts(bytes, max_len)?
+
+    if expected is .Some(.NoChecksum) {
+        let data: Vec<Fe32> = Vec.with_capacity<Fe32>(data_len)
+        for i in data_start..bytes.len {
+            data.push(Fe32 { val: BECH32_DECODE[bytes[i].to_u64()] })
+        }
+        return Bech32FeDecoded { hrp, variant: .NoChecksum, data }
+    }
+
+    if data_len < BECH32_CHECKSUM_LEN {
+        fail Bech32Error.DataTooShort { found: data_len }
+    }
+
+    let residue: u32 = compute_residue(hrp, bytes, data_start)
+    let variant: ChecksumVariant = if residue == BECH32_CONST {
+        ChecksumVariant.Bech32
+    } else if residue == BECH32M_CONST {
+        ChecksumVariant.Bech32m
+    } else {
+        fail Bech32Error.InvalidChecksum { residue }
+    }
+
+    if expected is .Some(want) {
+        if want != variant {
+            fail Bech32Error.InvalidChecksum { residue }
+        }
+    }
+
+    let payload_len: u64 = data_len - BECH32_CHECKSUM_LEN
+    let payload_end: u64 = data_start + payload_len
+    let data: Vec<Fe32> = Vec.with_capacity<Fe32>(payload_len)
+    for i in data_start..payload_end {
+        data.push(Fe32 { val: BECH32_DECODE[bytes[i].to_u64()] })
+    }
+    Bech32FeDecoded { hrp, variant, data }
+}
+
+/// Convert validated Bech32 ASCII slice `bytes[from..to]` (5-bit symbols) into 8-bit bytes with strict padding.
+priv fn decode_ascii_5to8_into(bytes: [u8], from: u64, to: u64, mut out: Vec<u8>) -> u64 fails { Bech32Error } {
+    let start_len: u64 = out.len()
+    let count: u64 = to - from
+    out.reserve((count * 5u64) / 8u64)
+
+    let acc: u32 = 0u32
+    let bits: u8 = 0u8
+    for i in from..to {
+        let sym: u8 = BECH32_DECODE[bytes[i].to_u64()]
+        acc = ((acc << 5u32) | sym.to_u32()) & 0x0fffu32
+        bits += 5u8
+        if bits >= 8u8 {
+            bits -= 8u8
+            out.push(((acc >> bits.to_u32()) & 0xffu32).to_u8())
+        }
+    }
+
+    if bits >= 5u8 {
+        out.truncate(start_len)
+        fail Bech32Error.InvalidPadding
+    }
+    if bits > 0u8 && ((acc << (8u8 - bits).to_u32()) & 0xffu32) != 0u32 {
+        out.truncate(start_len)
+        fail Bech32Error.NonZeroPadding
+    }
+    out.len() - start_len
+}
+
+/// Core 8-bit Bech32/Bech32m decoder with configurable max length and optional expected checksum variant.
+priv fn decode_bytes_internal(s: str, max_len: u64, expected: Option<ChecksumVariant>) -> Bech32Decoded fails { Bech32Error } {
+    let bytes: [u8] = s
+    let ParsedParts { hrp, data_start, data_len, is_upper: _ } = parse_bech32_parts(bytes, max_len)?
+
+    if expected is .Some(.NoChecksum) {
+        let out: Vec<u8> = []
+        let _ = decode_ascii_5to8_into(bytes, data_start, bytes.len, mut out)?
+        return Bech32Decoded { hrp, variant: .NoChecksum, data: out }
+    }
+
+    if data_len < BECH32_CHECKSUM_LEN {
+        fail Bech32Error.DataTooShort { found: data_len }
+    }
+
+    let residue: u32 = compute_residue(hrp, bytes, data_start)
+    let variant: ChecksumVariant = if residue == BECH32_CONST {
+        ChecksumVariant.Bech32
+    } else if residue == BECH32M_CONST {
+        ChecksumVariant.Bech32m
+    } else {
+        fail Bech32Error.InvalidChecksum { residue }
+    }
+
+    if expected is .Some(want) {
+        if want != variant {
+            fail Bech32Error.InvalidChecksum { residue }
+        }
+    }
+
+    let payload_end: u64 = bytes.len - BECH32_CHECKSUM_LEN
+    let out: Vec<u8> = []
+    let _ = decode_ascii_5to8_into(bytes, data_start, payload_end, mut out)?
+    Bech32Decoded { hrp, variant, data: out }
+}
+
+/// Decode a standard Bech32 or Bech32m string (max 90 chars) into HRP, detected variant, and 8-bit payload.
+pub fn bech32_decode(s: str) -> Bech32Decoded fails { Bech32Error } {
+    decode_bytes_internal(s, BECH32_MAX_LEN, .None)?
+}
+
+/// Decode a Bech32/Bech32m/NoChecksum string enforcing `expected` variant and the 90-char limit.
+pub fn bech32_decode_variant(s: str, expected: ChecksumVariant) -> Bech32Decoded fails { Bech32Error } {
+    decode_bytes_internal(s, BECH32_MAX_LEN, .Some(expected))?
+}
+
+/// Decode a Bech32 or Bech32m string without the 90-character limit (supports BOLT11 invoices and long Nostr payloads).
+pub fn bech32_decode_unchecked_length(s: str) -> Bech32Decoded fails { Bech32Error } {
+    decode_bytes_internal(s, 0u64, .None)?
+}
+
+/// Decode a standard Bech32 or Bech32m string (max 90 chars) into raw 5-bit `Fe32` field elements.
+pub fn bech32_decode_fe32(s: str) -> Bech32FeDecoded fails { Bech32Error } {
+    decode_fe32_internal(s, BECH32_MAX_LEN, .None)?
+}
+
+/// Decode raw 5-bit `Fe32` field elements enforcing a specific `ChecksumVariant` (supports `NoChecksum`).
+pub fn bech32_decode_fe32_variant(s: str, expected: ChecksumVariant) -> Bech32FeDecoded fails { Bech32Error } {
+    decode_fe32_internal(s, BECH32_MAX_LEN, .Some(expected))?
+}
+
+/// Decode raw 5-bit `Fe32` field elements without the 90-character limit (for BOLT11, Nostr, and long codewords).
+pub fn bech32_decode_fe32_unchecked_length(s: str) -> Bech32FeDecoded fails { Bech32Error } {
+    decode_fe32_internal(s, 0u64, .None)?
+}
+
+// --- SegWit codec (BIP-173 / BIP-350 / BIP-341 Taproot) ---
+
+/// Validate SegWit witness version (`0..=16`) and witness program length (`20|32` for v0; `2..=40` for v1..=16).
+priv fn validate_segwit_params(witness_version: u8, program_len: u64) fails { Bech32Error } {
+    if witness_version > 16u8 {
+        fail Bech32Error.InvalidWitnessVersion { version: witness_version }
+    }
+    if program_len < 2u64 || program_len > 40u64 {
+        fail Bech32Error.InvalidWitnessProgramLength { version: witness_version, length: program_len }
+    }
+    if witness_version == 0u8 && program_len != 20u64 && program_len != 32u64 {
+        fail Bech32Error.InvalidWitnessProgramLength { version: witness_version, length: program_len }
+    }
+}
+
+/// Encode a SegWit address directly into `out` (zero temporary allocations).
+/// Enforces BIP-173 (v0 -> Bech32, 20 or 32 bytes) and BIP-350/341 (v1..=16 -> Bech32m, 2..=40 bytes).
+pub fn segwit_encode_into(
+    hrp: Hrp,
+    witness_version: u8,
+    program: [u8],
+    uppercase: bool,
+    mut out: Vec<u8>,
+) -> u64 fails { Bech32Error } {
+    validate_segwit_params(witness_version, program.len)?
+    let variant: ChecksumVariant = if witness_version == 0u8 {
+        ChecksumVariant.Bech32
+    } else {
+        ChecksumVariant.Bech32m
+    }
+
+    let fe_len: u64 = (program.len * 8u64 + 4u64) / 5u64
+    let total_len: u64 = hrp.len.to_u64() + 1u64 + 1u64 + fe_len + BECH32_CHECKSUM_LEN
+    if total_len > BECH32_MAX_LEN {
+        fail Bech32Error.InvalidLength { found: total_len, max: BECH32_MAX_LEN }
+    }
+
+    out.reserve(total_len)
+    let hn: u64 = hrp.len.to_u64()
+    for i in 0u64..hn {
+        let c: u8 = if uppercase { ascii_to_upper(hrp.buf[i]) } else { ascii_to_lower(hrp.buf[i]) }
+        out.push(c)
+    }
+    out.push(49u8)
+
+    let chk: u32 = polymod_hrp(hrp)
+    chk = polymod_step(chk, witness_version)
+    let vch: u8 = if uppercase {
+        BECH32_ENCODE_UPPER[witness_version.to_u64()]
+    } else {
+        BECH32_ENCODE_LOWER[witness_version.to_u64()]
+    }
+    out.push(vch)
+
+    let acc: u32 = 0u32
+    let bits: u8 = 0u8
+    for i in 0u64..program.len {
+        acc = (acc << 8u32) | program[i].to_u32()
+        bits += 8u8
+        while bits >= 5u8 {
+            bits -= 5u8
+            let sym: u8 = ((acc >> bits.to_u32()) & 31u32).to_u8()
+            chk = polymod_step(chk, sym)
+            let ch: u8 = if uppercase { BECH32_ENCODE_UPPER[sym.to_u64()] } else { BECH32_ENCODE_LOWER[sym.to_u64()] }
+            out.push(ch)
+        }
+    }
+    if bits > 0u8 {
+        let sym: u8 = ((acc << (5u8 - bits).to_u32()) & 31u32).to_u8()
+        chk = polymod_step(chk, sym)
+        let ch: u8 = if uppercase { BECH32_ENCODE_UPPER[sym.to_u64()] } else { BECH32_ENCODE_LOWER[sym.to_u64()] }
+        out.push(ch)
+    }
+
+    finish_checksum_into(chk, variant, uppercase, mut out)
+    total_len
+}
+
+/// Encode a lowercase SegWit address (`v0` uses Bech32; `v1..=16` uses Bech32m).
+pub fn segwit_encode(hrp: Hrp, witness_version: u8, program: [u8]) -> str fails { Bech32Error } {
+    let buf: Vec<u8> = []
+    let _ = segwit_encode_into(hrp, witness_version, program, false, mut buf)?
+    std.bytes.Bytes.from_vec(move buf).into_str() ?? ""
+}
+
+/// Encode an uppercase SegWit address (e.g. for QR codes).
+pub fn segwit_encode_upper(hrp: Hrp, witness_version: u8, program: [u8]) -> str fails { Bech32Error } {
+    let buf: Vec<u8> = []
+    let _ = segwit_encode_into(hrp, witness_version, program, true, mut buf)?
+    std.bytes.Bytes.from_vec(move buf).into_str() ?? ""
+}
+
+/// Convenience helper to encode a SegWit v0 (P2WPKH 20B / P2WSH 32B) Bech32 address.
+pub fn segwit_encode_v0(hrp: Hrp, program: [u8]) -> str fails { Bech32Error } {
+    segwit_encode(hrp, 0u8, program)?
+}
+
+/// Convenience helper to encode a SegWit v1 (BIP-341 Taproot P2TR 32B) Bech32m address.
+pub fn segwit_encode_v1(hrp: Hrp, program: [u8]) -> str fails { Bech32Error } {
+    segwit_encode(hrp, 1u8, program)?
+}
+
+/// Internal SegWit decoder supporting either modern BIP-350 rules (`force_bech32 = false`)
+/// or legacy BIP-173 rules (`force_bech32 = true`, allowing Bech32 on versions `1..=16`).
+priv fn segwit_decode_internal(addr: str, force_bech32: bool) -> SegwitDecoded fails { Bech32Error } {
+    let bytes: [u8] = addr
+    let ParsedParts { hrp, data_start, data_len, is_upper: _ } = parse_bech32_parts(bytes, BECH32_MAX_LEN)?
+    if data_len < BECH32_CHECKSUM_LEN {
+        fail Bech32Error.DataTooShort { found: data_len }
+    }
+    if data_len == BECH32_CHECKSUM_LEN {
+        fail Bech32Error.EmptyData
+    }
+
+    let version: u8 = BECH32_DECODE[bytes[data_start].to_u64()]
+    if version > 16u8 {
+        fail Bech32Error.InvalidWitnessVersion { version }
+    }
+
+    let residue: u32 = compute_residue(hrp, bytes, data_start)
+    let want_const: u32 = if force_bech32 || version == 0u8 {
+        BECH32_CONST
+    } else {
+        BECH32M_CONST
+    }
+    if residue != want_const {
+        fail Bech32Error.InvalidChecksum { residue }
+    }
+
+    let prog_start: u64 = data_start + 1u64
+    let prog_end: u64 = bytes.len - BECH32_CHECKSUM_LEN
+    let program: Vec<u8> = []
+    let _ = decode_ascii_5to8_into(bytes, prog_start, prog_end, mut program)?
+    validate_segwit_params(version, program.len())?
+
+    SegwitDecoded { hrp, version, program }
+}
+
+/// Decode and strictly validate a SegWit address per BIP-173 & BIP-350.
+/// Accepts any valid HRP (including `bc`, `tb`, `bcrt`); use `segwit_decode_strict_hrp` to restrict to `bc`/`tb`.
+pub fn segwit_decode(addr: str) -> SegwitDecoded fails { Bech32Error } {
+    segwit_decode_internal(addr, false)?
+}
+
+/// Decode a SegWit address and additionally enforce that the HRP is Bitcoin mainnet (`bc`) or testnet (`tb`).
+pub fn segwit_decode_strict_hrp(addr: str) -> SegwitDecoded fails { Bech32Error } {
+    let dec: SegwitDecoded = segwit_decode_internal(addr, false)?
+    if !dec.hrp.is_valid_segwit() {
+        fail Bech32Error.InvalidSegwitHrp
+    }
+    dec
+}
+
+/// Decode a legacy BIP-173 SegWit address where witness versions `1..=16` still used the Bech32 checksum.
+pub fn segwit_decode_bech32_legacy(addr: str) -> SegwitDecoded fails { Bech32Error } {
+    segwit_decode_internal(addr, true)?
+}
+
+// --- BCH Syndrome Error Localization, Single-Error Correction & Erasure Recovery ---
+
+/// Multiply every 5-bit GF(32) coefficient packed in a 30-bit residue `packed` by `scalar` in GF(32).
+@inline
+priv fn gf32_scale_packed(packed: u32, scalar: u8) -> u32 {
+    if scalar == 0u8 {
+        return 0u32
+    }
+    if scalar == 1u8 {
+        return packed
+    }
+    let out: u32 = 0u32
+    for i in 0u32..6u32 {
+        let shift: u32 = i * 5u32
+        let c: u8 = ((packed >> shift) & 31u32).to_u8()
+        let p: u8 = gf32_mul_u8(c, scalar)
+        out = out | (p.to_u32() << shift)
+    }
+    out
+}
+
+/// Solve `e * base == syndrome` in GF(32)^6 for a non-zero `base` and non-zero `syndrome`.
+/// Returns `.Some(e)` iff there is a unique non-zero scalar `e in GF(32)` satisfying all 6 coordinates.
+@inline
+priv fn solve_single_syndrome(base: u32, syndrome: u32) -> Option<u8> {
+    if base == 0u32 || syndrome == 0u32 {
+        return .None
+    }
+    let e: u8 = 0u8
+    let found_pivot: bool = false
+    for i in 0u32..6u32 {
+        let shift: u32 = i * 5u32
+        let b_i: u8 = ((base >> shift) & 31u32).to_u8()
+        if b_i != 0u8 && !found_pivot {
+            let s_i: u8 = ((syndrome >> shift) & 31u32).to_u8()
+            if s_i == 0u8 {
+                return .None
+            }
+            e = gf32_div_u8(s_i, b_i)
+            found_pivot = true
+        }
+    }
+    if !found_pivot || e == 0u8 {
+        return .None
+    }
+    if gf32_scale_packed(base, e) == syndrome {
+        .Some(e)
+    } else {
+        .None
+    }
+}
+
+/// Compute `x^exp mod g(x)` packed into 30 bits (`exp = 0` yields `1`).
+@inline
+priv fn bch_power_mod(exp: u64) -> u32 {
+    let p: u32 = 1u32
+    for _ in 0u64..exp {
+        p = polymod_step(p, 0u8)
+    }
+    p
+}
+
+/// Locate a single character error in a Bech32 or Bech32m string using BCH syndrome algebra.
+///
+/// Handles both:
+/// - **Single substitution** within the Bech32 alphabet (anywhere in the data or 6-char checksum), and
+/// - **Single out-of-alphabet character** (treated as a known erasure at that offset).
+///
+/// Returns `.None` if the checksum is already valid, if the framing/HRP is invalid, if the string
+/// exceeds `BECH32_CODE_LEN` (`1023`), or if no unique single-character error accounts for the syndrome.
+pub fn locate_errors(s: str, variant: ChecksumVariant) -> Option<ErrorLocation> {
+    if variant is .NoChecksum {
+        return .None
+    }
+    let bytes: [u8] = s
+    if bytes.len == 0u64 || bytes.len > BECH32_CODE_LEN {
+        return .None
+    }
+
+    // Locate last '1' separator.
+    let sep_found: bool = false
+    let sep_pos: u64 = 0u64
+    let scan: u64 = bytes.len
+    while scan > 0u64 {
+        scan -= 1u64
+        if bytes[scan] == 49u8 {
+            sep_found = true
+            sep_pos = scan
+            break
+        }
+    }
+    if !sep_found || sep_pos == 0u64 || sep_pos > MAX_HRP_LEN {
+        return .None
+    }
+
+    let hrp_res: Result<Hrp, Bech32Error> = try Hrp.from_bytes(bytes[0u64..sep_pos])
+    let .Ok(hrp) = hrp_res else { return .None }
+
+    let data_start: u64 = sep_pos + 1u64
+    let data_len: u64 = bytes.len - data_start
+    if data_len < BECH32_CHECKSUM_LEN || data_len > BECH32_CODE_LEN {
+        return .None
+    }
+
+    // Determine consistent casing from HRP and valid data letters, and count out-of-alphabet bytes.
+    let has_upper: bool = false
+    let has_lower: bool = false
+    for i in 0u64..sep_pos {
+        let b: u8 = bytes[i]
+        if b >= 65u8 && b <= 90u8 { has_upper = true }
+        if b >= 97u8 && b <= 122u8 { has_lower = true }
+    }
+
+    let invalid_count: u64 = 0u64
+    let invalid_data_idx: u64 = 0u64
+    let chk: u32 = polymod_hrp(hrp)
+
+    for j in 0u64..data_len {
+        let b: u8 = bytes[data_start + j]
+        let d: u8 = BECH32_DECODE[b.to_u64()]
+        if d == BECH32_INVALID {
+            invalid_count += 1u64
+            invalid_data_idx = j
+            if invalid_count > 1u64 {
+                return .None
+            }
+            chk = polymod_step(chk, 0u8)
+        } else {
+            if b >= 65u8 && b <= 90u8 { has_upper = true }
+            if b >= 97u8 && b <= 122u8 { has_lower = true }
+            chk = polymod_step(chk, d)
+        }
+    }
+
+    if has_upper && has_lower {
+        return .None
+    }
+    let is_upper: bool = has_upper
+    let syndrome: u32 = chk ^ variant.target_const()
+
+    if invalid_count == 1u64 {
+        let from_end: u64 = data_len - 1u64 - invalid_data_idx
+        let str_idx: u64 = data_start + invalid_data_idx
+        let found_byte: u8 = bytes[str_idx]
+        if syndrome == 0u32 {
+            let expected_byte: u8 = if is_upper { BECH32_ENCODE_UPPER[0] } else { BECH32_ENCODE_LOWER[0] }
+            return .Some(ErrorLocation {
+                str_index: str_idx,
+                from_end,
+                found_byte,
+                expected_byte,
+                delta: Fe32.Q,
+            })
+        }
+        let base: u32 = bch_power_mod(from_end)
+        let .Some(e) = solve_single_syndrome(base, syndrome) else { return .None }
+        let expected_byte: u8 = if is_upper { BECH32_ENCODE_UPPER[e.to_u64()] } else { BECH32_ENCODE_LOWER[e.to_u64()] }
+        return .Some(ErrorLocation {
+            str_index: str_idx,
+            from_end,
+            found_byte,
+            expected_byte,
+            delta: Fe32 { val: e },
+        })
+    }
+
+    if syndrome == 0u32 {
+        return .None
+    }
+
+    // Walk `from_end = 0 .. data_len - 1` advancing `base = x^from_end mod g(x)` incrementally in O(L).
+    let base: u32 = 1u32
+    for from_end in 0u64..data_len {
+        if solve_single_syndrome(base, syndrome) is .Some(e) {
+            let data_idx: u64 = data_len - 1u64 - from_end
+            let str_idx: u64 = data_start + data_idx
+            let found_byte: u8 = bytes[str_idx]
+            let found_fe: u8 = BECH32_DECODE[found_byte.to_u64()]
+            let expected_fe: u8 = found_fe ^ e
+            let expected_byte: u8 = if is_upper {
+                BECH32_ENCODE_UPPER[expected_fe.to_u64()]
+            } else {
+                BECH32_ENCODE_LOWER[expected_fe.to_u64()]
+            }
+            return .Some(ErrorLocation {
+                str_index: str_idx,
+                from_end,
+                found_byte,
+                expected_byte,
+                delta: Fe32 { val: e },
+            })
+        }
+        base = polymod_step(base, 0u8)
+    }
+
+    .None
+}
+
+/// Apply a single-character BCH syndrome fix to `s` under `variant`, returning the corrected string if unique.
+pub fn suggest_fix(s: str, variant: ChecksumVariant) -> Option<str> {
+    let .Some(loc) = locate_errors(s, variant) else { return .None }
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0u64..bytes.len {
+        if i == loc.str_index {
+            out.push_byte(loc.expected_byte)
+        } else {
+            out.push_byte(bytes[i])
+        }
+    }
+    let fixed: Result<str, std.Malformed> = try out.into_str()
+    if fixed is .Ok(res) { .Some(res) } else { .None }
+}
+
+/// Locate a single-character error in a SegWit address (automatically handling v0/Bech32 and v1..16/Bech32m,
+/// including errors on the witness version character itself).
+pub fn locate_errors_segwit(addr: str) -> Option<ErrorLocation> {
+    let c0: Option<ErrorLocation> = locate_errors(addr, .Bech32)
+    let c1: Option<ErrorLocation> = locate_errors(addr, .Bech32m)
+
+    let ok0: bool = false
+    if c0 is .Some(_) {
+        if suggest_fix(addr, .Bech32) is .Some(fixed0) {
+            let r0: Result<SegwitDecoded, Bech32Error> = try segwit_decode(fixed0)
+            ok0 = r0.is_ok()
+        }
+    }
+
+    let ok1: bool = false
+    if c1 is .Some(_) {
+        if suggest_fix(addr, .Bech32m) is .Some(fixed1) {
+            let r1: Result<SegwitDecoded, Bech32Error> = try segwit_decode(fixed1)
+            ok1 = r1.is_ok()
+        }
+    }
+
+    if ok0 && !ok1 {
+        c0
+    } else if ok1 && !ok0 {
+        c1
+    } else {
+        .None
+    }
+}
+
+/// Suggest a unique single-character correction for a malformed SegWit address.
+pub fn suggest_fix_segwit(addr: str) -> Option<str> {
+    let .Some(loc) = locate_errors_segwit(addr) else { return .None }
+    let bytes: [u8] = addr
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0u64..bytes.len {
+        if i == loc.str_index {
+            out.push_byte(loc.expected_byte)
+        } else {
+            out.push_byte(bytes[i])
+        }
+    }
+    let fixed: Result<str, std.Malformed> = try out.into_str()
+    if fixed is .Ok(res) { .Some(res) } else { .None }
+}
+
+/// Recover up to 3 errors at known positions (erasures, indexed `0` from the end of the string)
+/// by solving the exact `6 x k` linear BCH syndrome system over GF(32).
+pub fn correct_erasures(s: str, variant: ChecksumVariant, erasures_from_end: [u64]) -> Option<Vec<ErrorLocation>> {
+    if variant is .NoChecksum {
+        return .None
+    }
+    let k: u64 = erasures_from_end.len
+    if k == 0u64 || k > 3u64 {
+        return .None
+    }
+    let bytes: [u8] = s
+    if bytes.len == 0u64 || bytes.len > BECH32_CODE_LEN {
+        return .None
+    }
+
+    let parts_res: Result<ParsedParts, Bech32Error> = try parse_bech32_parts(bytes, BECH32_CODE_LEN)
+    let .Ok(parts) = parts_res else { return .None }
+    if parts.data_len < BECH32_CHECKSUM_LEN {
+        return .None
+    }
+
+    // Validate erasure indices are distinct and within the data+checksum region.
+    for i in 0u64..k {
+        if erasures_from_end[i] >= parts.data_len {
+            return .None
+        }
+        for j in (i + 1u64)..k {
+            if erasures_from_end[i] == erasures_from_end[j] {
+                return .None
+            }
+        }
+    }
+
+    let residue: u32 = compute_residue(parts.hrp, bytes, parts.data_start)
+    let syndrome: u32 = residue ^ variant.target_const()
+
+    // Build augmented 6 x (k + 1) matrix over GF(32) flattened as 6 rows of 4 bytes (`row * 4 + col`).
+    let mat: [u8; 24] = [0u8; 24]
+    for col in 0u64..k {
+        let p: u32 = bch_power_mod(erasures_from_end[col])
+        for row in 0u64..6u64 {
+            mat[row * 4u64 + col] = ((p >> (row.to_u32() * 5u32)) & 31u32).to_u8()
+        }
+    }
+    for row in 0u64..6u64 {
+        mat[row * 4u64 + k] = ((syndrome >> (row.to_u32() * 5u32)) & 31u32).to_u8()
+    }
+
+    // Gaussian elimination in GF(32) with partial pivoting.
+    for col in 0u64..k {
+        let pivot_row: u64 = 6u64
+        for r in col..6u64 {
+            if mat[r * 4u64 + col] != 0u8 {
+                pivot_row = r
+                break
+            }
+        }
+        if pivot_row == 6u64 {
+            return .None
+        }
+        if pivot_row != col {
+            for c in col..=k {
+                let tmp: u8 = mat[col * 4u64 + c]
+                mat[col * 4u64 + c] = mat[pivot_row * 4u64 + c]
+                mat[pivot_row * 4u64 + c] = tmp
+            }
+        }
+        let piv: u8 = mat[col * 4u64 + col]
+        for c in col..=k {
+            mat[col * 4u64 + c] = gf32_div_u8(mat[col * 4u64 + c], piv)
+        }
+        for r in 0u64..6u64 {
+            if r != col {
+                let factor: u8 = mat[r * 4u64 + col]
+                if factor != 0u8 {
+                    for c in col..=k {
+                        mat[r * 4u64 + c] = mat[r * 4u64 + c] ^ gf32_mul_u8(factor, mat[col * 4u64 + c])
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify all remaining redundant equations (rows k..6) have zero RHS.
+    for r in k..6u64 {
+        if mat[r * 4u64 + k] != 0u8 {
+            return .None
+        }
+    }
+
+    let results: Vec<ErrorLocation> = Vec.with_capacity<ErrorLocation>(k)
+    for col in 0u64..k {
+        let delta: u8 = mat[col * 4u64 + k]
+        let from_end: u64 = erasures_from_end[col]
+        let data_idx: u64 = parts.data_len - 1u64 - from_end
+        let str_idx: u64 = parts.data_start + data_idx
+        let found_byte: u8 = bytes[str_idx]
+        let found_fe: u8 = BECH32_DECODE[found_byte.to_u64()]
+        let expected_fe: u8 = found_fe ^ delta
+        let expected_byte: u8 = if parts.is_upper {
+            BECH32_ENCODE_UPPER[expected_fe.to_u64()]
+        } else {
+            BECH32_ENCODE_LOWER[expected_fe.to_u64()]
+        }
+        results.push(ErrorLocation {
+            str_index: str_idx,
+            from_end,
+            found_byte,
+            expected_byte,
+            delta: Fe32 { val: delta },
+        })
+    }
+    .Some(results)
+}

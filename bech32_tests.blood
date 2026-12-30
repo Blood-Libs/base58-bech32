@@ -1,0 +1,442 @@
+/// Comprehensive unit tests for Bech32 (BIP-173), Bech32m (BIP-350), SegWit (BIP-173/350/341),
+/// GF(32) arithmetic, Hrp validation, long BOLT11/Nostr decoding, and BCH error location/correction.
+namespace base58_bech32
+
+// --- BIP-173 Official Test Vectors ---
+
+test "BIP-173: all valid Bech32 strings (including 83-char HRP, upper/lower) rejected by Bech32m" {
+    let vectors: Vec<str> = [
+        "A12UEL5L",
+        "a12uel5l",
+        "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs",
+        "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw",
+        "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j",
+        "split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w",
+        "?1ezyfcl",
+    ]
+    for s in vectors {
+        let dec: Bech32FeDecoded = bech32_decode_fe32(s)?
+        assert dec.variant == ChecksumVariant.Bech32
+        // Valid Bech32 must be rejected when Bech32m is requested.
+        let bad_m: Result<Bech32FeDecoded, Bech32Error> = try bech32_decode_fe32_variant(s, .Bech32m)
+        assert bad_m is .Err(.InvalidChecksum { .. })
+    }
+}
+
+test "BIP-173: all invalid Bech32 strings rejected" {
+    let invalid: Vec<str> = [
+        "\u{0020}1nwldj5",
+        "\u{007f}1axkwrx",
+        "\u{0080}1eym55h",
+        "an84characterslonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1569pvx",
+        "pzry9x0s0muk",
+        "1pzry9x0s0muk",
+        "x1b4n0q5v",
+        "li1dgmt3",
+        "de1lg7wt\u{00ff}",
+        "A1G7SGD8",
+        "10a06t8",
+        "1qzzfhee",
+    ]
+    for s in invalid {
+        let r: Result<Bech32FeDecoded, Bech32Error> = try bech32_decode_fe32(s)
+        assert r.is_err()
+    }
+    // Checksum calculated with uppercase HRP specifically yields InvalidChecksum.
+    let upper_chk: Result<Bech32FeDecoded, Bech32Error> = try bech32_decode_fe32_variant("A1G7SGD8", .Bech32)
+    assert upper_chk is .Err(.InvalidChecksum { .. })
+}
+
+test "BIP-173: all valid legacy SegWit address vectors and scriptPubKey payloads" {
+    // v0 P2WPKH uppercase
+    let d0: SegwitDecoded = segwit_decode("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4")?
+    assert d0.hrp == Hrp.BC
+    assert d0.version == 0u8
+    assert d0.program.view_of() == [
+        0x75u8, 0x1eu8, 0x76u8, 0xe8u8, 0x19u8, 0x91u8, 0x96u8, 0xd4u8, 0x54u8, 0x94u8,
+        0x1cu8, 0x45u8, 0xd1u8, 0xb3u8, 0xa3u8, 0x23u8, 0xf1u8, 0x43u8, 0x3bu8, 0xd6u8,
+    ]
+    assert segwit_encode_upper(d0.hrp, d0.version, d0.program.view_of())? == "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4"
+    assert segwit_encode_v0(Hrp.BC, d0.program.view_of())? == "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+
+    // v0 P2WSH testnet
+    let d1: SegwitDecoded = segwit_decode("tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7")?
+    assert d1.hrp == Hrp.TB
+    assert d1.version == 0u8
+    assert d1.program.len() == 32u64
+    assert segwit_encode(d1.hrp, d1.version, d1.program.view_of())? == "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7"
+
+    // v0 P2WSH testnet #2
+    let d5: SegwitDecoded = segwit_decode("tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy")?
+    assert d5.hrp == Hrp.TB && d5.version == 0u8 && d5.program.len() == 32u64
+    assert segwit_encode(d5.hrp, d5.version, d5.program.view_of())? == "tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy"
+
+    // Legacy BIP-173 v1/v16/v2 vectors (Bech32 checksum before BIP-350): rejected by modern segwit_decode, accepted by legacy decoder.
+    let legacy_addrs: Vec<str> = [
+        "bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7k7grplx",
+        "BC1SW50QA3JX3S",
+        "bc1zw508d6qejxtdg4y5r3zarvaryvg6kdaj",
+    ]
+    for addr in legacy_addrs {
+        let modern: Result<SegwitDecoded, Bech32Error> = try segwit_decode(addr)
+        assert modern is .Err(.InvalidChecksum { .. })
+        let leg: SegwitDecoded = segwit_decode_bech32_legacy(addr)?
+        assert leg.version >= 1u8
+    }
+}
+
+test "BIP-173: all invalid SegWit address vectors rejected" {
+    let invalid_strict: Vec<str> = [
+        "tc1qw508d6qejxtdg4y5r3zarvary0c5xw7kg3g4ty", // invalid HRP
+        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5", // invalid checksum
+        "BC13W508D6QEJXTDG4Y5R3ZARVARY0C5XW7KN40WF2", // invalid witness version 17
+        "bc1rw5uspcuh", // invalid program length (1 byte)
+        "bc10w508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kw5rljs90", // invalid program length (41 bytes)
+        "BC1QR508D6QEJXTDG4Y5R3ZARVARYV98GJ9P", // invalid v0 program length (16 bytes)
+        "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sL5k7", // mixed case
+        "bc1zw508d6qejxtdg4y5r3zarvaryvqyzf3du", // zero padding > 4 bits
+        "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3pjxtptv", // non-zero padding
+        "bc1gmk9yu", // empty data section
+    ]
+    for addr in invalid_strict {
+        let r: Result<SegwitDecoded, Bech32Error> = try segwit_decode_strict_hrp(addr)
+        assert r.is_err()
+    }
+}
+
+// --- BIP-350 Official Test Vectors ---
+
+test "BIP-350: all valid Bech32m strings (including 83-char HRP) rejected by Bech32" {
+    let vectors: Vec<str> = [
+        "A1LQFN3A",
+        "a1lqfn3a",
+        "an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11sg7hg6",
+        "abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx",
+        "11llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllludsr8",
+        "split1checkupstagehandshakeupstreamerranterredcaperredlc445v",
+        "?1v759aa",
+    ]
+    for s in vectors {
+        let dec: Bech32FeDecoded = bech32_decode_fe32(s)?
+        assert dec.variant == ChecksumVariant.Bech32m
+        let bad_b32: Result<Bech32FeDecoded, Bech32Error> = try bech32_decode_fe32_variant(s, .Bech32)
+        assert bad_b32 is .Err(.InvalidChecksum { .. })
+    }
+}
+
+test "BIP-350: all invalid Bech32m strings rejected" {
+    let invalid: Vec<str> = [
+        "\u{0020}1xj0phk",
+        "\u{007f}1g6xzxy",
+        "\u{0080}1vctc34",
+        "an84characterslonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11d6pts4",
+        "qyrz8wqd2c9m",
+        "1qyrz8wqd2c9m",
+        "y1b0jsk6g",
+        "lt1igcx5c0",
+        "in1muywd",
+        "mm1crxm3i",
+        "au1s5cgom",
+        "M1VUXWEZ",
+        "16plkw9",
+        "1p2gdwpf",
+    ]
+    for s in invalid {
+        let r: Result<Bech32FeDecoded, Bech32Error> = try bech32_decode_fe32(s)
+        assert r.is_err()
+    }
+    let upper_chk: Result<Bech32FeDecoded, Bech32Error> = try bech32_decode_fe32_variant("M1VUXWEZ", .Bech32m)
+    assert upper_chk is .Err(.InvalidChecksum { .. })
+}
+
+test "BIP-350: all 8 valid SegWit (v0 Bech32 + v1 Taproot/v2/v16 Bech32m) addresses roundtrip" {
+    let valid_lower: Vec<str> = [
+        "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7",
+        "bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kt5nd6y",
+        "bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs",
+        "tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy",
+        "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c",
+        "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0",
+    ]
+    for addr in valid_lower {
+        let dec: SegwitDecoded = segwit_decode_strict_hrp(addr)?
+        assert segwit_encode(dec.hrp, dec.version, dec.program.view_of())? == addr
+    }
+
+    // Uppercase BIP-350 vectors
+    let u0: SegwitDecoded = segwit_decode_strict_hrp("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4")?
+    assert u0.version == 0u8 && u0.program.len() == 20u64
+    assert segwit_encode_upper(u0.hrp, u0.version, u0.program.view_of())? == "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4"
+
+    let u3: SegwitDecoded = segwit_decode_strict_hrp("BC1SW50QGDZ25J")?
+    assert u3.version == 16u8 && u3.program.view_of() == [0x75u8, 0x1eu8]
+    assert segwit_encode_upper(u3.hrp, u3.version, u3.program.view_of())? == "BC1SW50QGDZ25J"
+
+    // BIP-341 Taproot P2TR mainnet vector (32-byte x-only pubkey)
+    let tap: SegwitDecoded = segwit_decode("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0")?
+    assert tap.hrp == Hrp.BC
+    assert tap.version == 1u8
+    assert tap.program.len() == 32u64
+    assert segwit_encode_v1(Hrp.BC, tap.program.view_of())? == "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"
+
+    // Real mainnet Block 801266 vectors from rust-bech32
+    let m0: SegwitDecoded = segwit_decode("bc1q2s3rjwvam9dt2ftt4sqxqjf3twav0gdx0k0q2etxflx38c3x8tnssdmnjq")?
+    assert segwit_encode(m0.hrp, m0.version, m0.program.view_of())? == "bc1q2s3rjwvam9dt2ftt4sqxqjf3twav0gdx0k0q2etxflx38c3x8tnssdmnjq"
+    let m1: SegwitDecoded = segwit_decode("bc1py3m7vwnghyne9gnvcjw82j7gqt2rafgdmlmwmqnn3hvcmdm09rjqcgrtxs")?
+    assert segwit_encode(m1.hrp, m1.version, m1.program.view_of())? == "bc1py3m7vwnghyne9gnvcjw82j7gqt2rafgdmlmwmqnn3hvcmdm09rjqcgrtxs"
+}
+
+test "BIP-350: all 15 invalid SegWit address vectors rejected" {
+    let invalid: Vec<str> = [
+        "tc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq5zuyut", // invalid HRP
+        "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd", // v1 with Bech32 checksum
+        "tb1z0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqglt7rf", // v2 with Bech32 checksum
+        "BC1S0XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ54WELL", // v16 with Bech32 checksum
+        "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kemeawh", // v0 with Bech32m checksum
+        "tb1q0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq24jc47", // v0 with Bech32m checksum
+        "bc1p38j9r5y49hruaue7wxjce0updqjuyyx0kh56v8s25huc6995vvpql3jow4", // invalid char 'o' in checksum
+        "BC130XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ7ZWS8R", // invalid witness version 17
+        "bc1pw5dgrnzv", // 1-byte witness program
+        "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v8n0nx0muaewav253zgeav", // 41-byte witness program
+        "BC1QR508D6QEJXTDG4Y5R3ZARVARYV98GJ9P", // invalid v0 program length
+        "tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq47Zagq", // mixed case
+        "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v07qwwzcrf", // zero padding > 4 bits
+        "tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vpggkg4j", // non-zero padding
+        "bc1gmk9yu", // empty data section
+    ]
+    for addr in invalid {
+        let r: Result<SegwitDecoded, Bech32Error> = try segwit_decode_strict_hrp(addr)
+        assert r.is_err()
+    }
+}
+
+test "bech32: Hrp validation, case-insensitive Eq/Ord/Hash, and regtest bcrt" {
+    let bc_lo: Hrp = Hrp.parse("bc")?
+    let bc_hi: Hrp = Hrp.parse("BC")?
+    assert bc_lo == bc_hi
+    assert bc_lo == Hrp.BC
+    assert std.Hash.hash(bc_lo) == std.Hash.hash(bc_hi)
+    assert std.Ord.cmp(bc_lo, bc_hi) is Ordering.Equal
+    assert std.Ord.cmp(Hrp.BC, Hrp.TB) is Ordering.Less
+    assert bc_hi.to_str() == "BC"
+    assert bc_hi.to_lowercase() == "bc"
+    assert bc_lo.to_uppercase() == "BC"
+    assert bc_lo.is_mainnet() && !bc_lo.is_testnet() && bc_lo.is_valid_segwit()
+    assert Hrp.TB.is_testnet() && Hrp.TB.is_valid_segwit()
+    assert Hrp.BCRT.is_regtest() && !Hrp.BCRT.is_valid_segwit()
+
+    // Regtest address works with segwit_decode, rejected by segwit_decode_strict_hrp.
+    let prog20: [u8; 20] = [0x11u8; 20]
+    let reg_addr: str = segwit_encode(Hrp.BCRT, 0u8, prog20)?
+    let dec_reg: SegwitDecoded = segwit_decode(reg_addr)?
+    assert dec_reg.hrp == Hrp.BCRT && dec_reg.program.view_of() == prog20
+    let strict_reg: Result<SegwitDecoded, Bech32Error> = try segwit_decode_strict_hrp(reg_addr)
+    assert strict_reg is .Err(.InvalidSegwitHrp)
+
+    // Invalid HRPs.
+    assert (try Hrp.parse("")) is .Err(.EmptyHrp)
+    assert (try Hrp.parse("Bc")) is .Err(.MixedCase)
+    assert (try Hrp.parse("has space")) is .Err(.InvalidHrpByte { byte: 32u8, index: 3u64 })
+    let hrp84: [u8; 84] = [97u8; 84]
+    assert (try Hrp.from_bytes(hrp84)) is .Err(.HrpTooLong { found: 84u64 })
+}
+
+test "bech32: GF(32) Fe32 alphabet, wheels, and multiplicative inverses" {
+    let alpha: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..32u64 {
+        let fe: Fe32 = Fe32.from_u8(i.to_u8())?
+        alpha.push_byte(fe.to_char_byte())
+        assert Fe32.from_char(fe.to_char_byte())? == fe
+        assert Fe32.from_char(fe.to_upper_char_byte())? == fe
+        assert Fe32.mul(fe, Fe32.Q) == Fe32.Q
+        assert Fe32.mul(fe, Fe32.P) == fe
+        assert Fe32.add(fe, fe) == Fe32.Q
+        if i > 0u64 {
+            let .Some(inv) = fe.inv() else { assert false; return }
+            assert Fe32.mul(fe, inv) == Fe32.P
+            assert Fe32.div(Fe32.P, fe) == .Some(inv)
+        } else {
+            assert fe.inv().is_none()
+            assert Fe32.div(Fe32.P, Fe32.Q).is_none()
+        }
+    }
+    assert alpha.into_str()? == "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+    // Codex32 / rust-bech32 translation wheel (clockwise & counterclockwise).
+    let base: Fe32 = Fe32.from_u8(20u8)?
+    let cur: Fe32 = Fe32.P
+    let cw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(31u64)
+    for _ in 0u64..31u64 {
+        cw.push_byte(cur.to_char_byte())
+        cur = Fe32.mul(cur, base)
+    }
+    assert cw.into_str()? == "p529kt3uw8hlmecvxr470na6djfsgyz"
+
+    let cur2: Fe32 = Fe32.P
+    let ccw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(31u64)
+    for _ in 0u64..31u64 {
+        ccw.push_byte(cur2.to_char_byte())
+        let .Some(next) = Fe32.div(cur2, base) else { assert false; return }
+        cur2 = next
+    }
+    assert ccw.into_str()? == "pzygsfjd6an074rxvcemlh8wu3tk925"
+}
+
+test "bech32: rust-bech32 vectors, NoChecksum, and unchecked length (>90 chars for BOLT11/Nostr)" {
+    let data20: [u8; 20] = [
+        0xffu8, 0x1eu8, 0x76u8, 0xe8u8, 0x19u8, 0x91u8, 0x96u8, 0xd4u8, 0x54u8, 0x94u8,
+        0x1cu8, 0x45u8, 0xd1u8, 0xb3u8, 0xa3u8, 0x23u8, 0xf1u8, 0x43u8, 0x3bu8, 0xd6u8,
+    ]
+    let hrp_test: Hrp = Hrp.parse("test")?
+    assert bech32_encode(hrp_test, data20, .Bech32)? == "test1lu08d6qejxtdg4y5r3zarvary0c5xw7kw79nnx"
+    assert bech32_encode_upper(hrp_test, data20, .Bech32)? == "TEST1LU08D6QEJXTDG4Y5R3ZARVARY0C5XW7KW79NNX"
+    assert bech32_encode(hrp_test, data20, .Bech32m)? == "test1lu08d6qejxtdg4y5r3zarvary0c5xw7kmz4lky"
+
+    let dec1: Bech32Decoded = bech32_decode("test1lu08d6qejxtdg4y5r3zarvary0c5xw7kmz4lky")?
+    assert dec1.hrp == hrp_test && dec1.variant == .Bech32m && dec1.data.view_of() == data20
+
+    // NoChecksum roundtrip
+    let ab20: [u8; 20] = [0xabu8; 20]
+    let hrp_abc: Hrp = Hrp.parse("abc")?
+    let no_chk: str = bech32_encode(hrp_abc, ab20, .NoChecksum)?
+    assert no_chk == "abc14w46h2at4w46h2at4w46h2at4w46h2at"
+    assert (try bech32_decode(no_chk)).is_err()
+    let dec_no_chk: Bech32Decoded = bech32_decode_variant(no_chk, .NoChecksum)?
+    assert dec_no_chk.variant == .NoChecksum && dec_no_chk.data.view_of() == ab20
+
+    // 91-char string rejected by standard bech32_decode, accepted by bech32_decode_unchecked_length.
+    let s91: str = "abcd1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqrw9z3s"
+    assert s91.len() == 91u64
+    assert (try bech32_decode(s91)) is .Err(.InvalidLength { found: 91u64, max: 90u64 })
+    let dec91: Bech32Decoded = bech32_decode_unchecked_length(s91)?
+    assert dec91.hrp == Hrp.parse("abcd")? && dec91.data.len() == 50u64
+
+    // Maximum 1023-char BCH codeword (632 bytes with 4-char HRP, matching rust-bech32).
+    let long_data: [u8; 632] = [0u8; 632]
+    let hrp_abcd: Hrp = Hrp.parse("abcd")?
+    let s1023: str = bech32_encode_unchecked_length(hrp_abcd, long_data, .Bech32m)?
+    assert s1023.len() == 1023u64
+    let dec1023: Bech32Decoded = bech32_decode_unchecked_length(s1023)?
+    assert dec1023.variant == .Bech32m && dec1023.data.view_of() == long_data
+
+    // Long Nostr/BOLT11-style payload (>1023 chars) roundtrips with unchecked_length.
+    let bolt_hrp: Hrp = Hrp.parse("lnbc2500u")?
+    let bolt_payload: [u8; 200] = [0x42u8; 200]
+    let invoice: str = bech32_encode_unchecked_length(bolt_hrp, bolt_payload, .Bech32)?
+    assert invoice.len() > 300u64
+    let dec_inv: Bech32Decoded = bech32_decode_unchecked_length(invoice)?
+    assert dec_inv.hrp == bolt_hrp && dec_inv.data.view_of() == bolt_payload
+}
+
+test "bech32: BCH syndrome error localization, suggest_fix, and up-to-3 erasure recovery" {
+    let valid: str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
+
+    // Valid string has no error to locate.
+    assert locate_errors(valid, .Bech32).is_none()
+    assert suggest_fix(valid, .Bech32).is_none()
+
+    // Vector 1 (rust-bech32 correction.rs): last 'q' corrupted to 'x' (from_end = 0, delta = Fe32(6) = 'x').
+    let err0: str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdx"
+    let .Some(loc0) = locate_errors(err0, .Bech32) else { assert false; return }
+    assert loc0.from_end == 0u64 && loc0.expected_byte == 113u8 && loc0.delta.to_u8() == 6u8
+    assert suggest_fix(err0, .Bech32) == .Some(valid.clone())
+    assert suggest_fix_segwit(err0) == .Some(valid.clone())
+
+    // Vector 2 (rust-bech32 correction.rs): 'z' corrupted to 'f', 6 chars from end (delta = 't' = 11).
+    let err6: str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzfwf5mdq"
+    let .Some(loc6) = locate_errors(err6, .Bech32) else { assert false; return }
+    assert loc6.from_end == 6u64 && loc6.expected_byte == 122u8 && loc6.delta.to_u8() == 11u8
+    assert suggest_fix(err6, .Bech32) == .Some(valid.clone())
+
+    // Vector 3 (rust-bech32 correction.rs): '3' corrupted to 'q', 20 chars from end (delta = '3' = 17).
+    let err20: str = "bc1qar0srrr7xfkvy5l64qlydnw9re59gtzzwf5mdq"
+    let .Some(loc20) = locate_errors(err20, .Bech32) else { assert false; return }
+    assert loc20.from_end == 20u64 && loc20.expected_byte == 51u8 && loc20.delta.to_u8() == 17u8
+    assert suggest_fix(err20, .Bech32) == .Some(valid.clone())
+
+    // Vector 4: Two errors cannot be uniquely located without erasures.
+    let err_two: str = "bc1qar0srrr7xfkvy5l64qlydnw9re59gtzzwf5mdx"
+    assert locate_errors(err_two, .Bech32).is_none()
+    assert suggest_fix(err_two, .Bech32).is_none()
+
+    // Recovering 2 errors via known erasure positions [0, 20].
+    let .Some(e2) = correct_erasures(err_two, .Bech32, [0u64, 20u64]) else { assert false; return }
+    assert e2.len() == 2u64
+    assert e2.view_of()[0].from_end == 0u64 && e2.view_of()[0].delta.to_u8() == 6u8
+    assert e2.view_of()[1].from_end == 20u64 && e2.view_of()[1].delta.to_u8() == 17u8
+
+    // Vector 5: Recovering 3 errors via known erasure positions [37, 0, 20] (rust-bech32 correction.rs).
+    let err_three: str = "bc1q9r0srrr7xfkvy5l64qlydnw9re59gtzzwf5mdx"
+    let .Some(e3) = correct_erasures(err_three, .Bech32, [37u64, 0u64, 20u64]) else { assert false; return }
+    assert e3.len() == 3u64
+    assert e3.view_of()[0].from_end == 37u64 && e3.view_of()[0].delta.to_u8() == 24u8 // 'c'
+    assert e3.view_of()[1].from_end == 0u64 && e3.view_of()[1].delta.to_u8() == 6u8   // 'x'
+    assert e3.view_of()[2].from_end == 20u64 && e3.view_of()[2].delta.to_u8() == 17u8 // '3'
+
+    // Out-of-alphabet character (e.g. 'o' instead of '0') located and fixed automatically!
+    let bad_char_tap: str = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jjo"
+    let good_tap: str = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"
+    assert suggest_fix(bad_char_tap, .Bech32m) == .Some(good_tap.clone())
+    assert suggest_fix_segwit(bad_char_tap) == .Some(good_tap.clone())
+
+    // Corrupted witness version ('p' -> 'q' on Taproot address) fixed by suggest_fix_segwit!
+    let bad_ver_tap: str = "bc1q0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"
+    assert suggest_fix_segwit(bad_ver_tap) == .Some(good_tap.clone())
+
+    // Uppercase preservation on fix.
+    let bad_upper: str = "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T5"
+    assert suggest_fix_segwit(bad_upper) == .Some("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4")
+
+    // rust-bech32 fuzzer regression_vector_1 must NOT produce a false single-error fix.
+    let fuzz_reg1: str = "bc1awzrzyqr3ja8w7hnja2spmkgfdcgvqwp5sw94af4ngsjecfz0w0pqud7k38"
+    assert locate_errors(fuzz_reg1, .Bech32).is_none()
+}
+
+test "bech32: convert_bits edge cases and errors" {
+    let raw: [u8; 4] = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+    let f5: Vec<u8> = convert_bits(raw, 8u8, 5u8, true)?
+    assert convert_bits(f5.view_of(), 5u8, 8u8, false)?.view_of() == raw
+
+    // Non-zero padding rejected when pad = false.
+    let bad_nz: [u8; 2] = [0u8, 1u8]
+    assert (try convert_bits(bad_nz, 5u8, 8u8, false)) is .Err(.NonZeroPadding)
+
+    // Excess zero padding (> 4 bits, e.g. single 5-bit zero) rejected when pad = false.
+    assert (try convert_bits([0u8], 5u8, 8u8, false)) is .Err(.InvalidPadding)
+
+    // Value >= 2^from_bits rejected.
+    assert (try convert_bits([32u8], 5u8, 8u8, false)) is .Err(.InvalidFieldElement { value: 32u8 })
+
+    // Invalid bit widths rejected.
+    assert (try convert_bits(raw, 0u8, 5u8, true)) is .Err(.InvalidBitWidth { from_bits: 0u8, to_bits: 5u8 })
+    assert (try convert_bits(raw, 8u8, 9u8, true)) is .Err(.InvalidBitWidth { from_bits: 8u8, to_bits: 9u8 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bech32_zero_alloc_hotpath() -> bool {
+    let err: str = "bc1qar0srrr7xfkvy5l64qlydnw9re59gtzzwf5mdq"
+    let loc: Option<ErrorLocation> = locate_errors(err, .Bech32)
+    let p: u32 = polymod([3u8, 3u8, 0u8, 2u8, 3u8, 0u8, 14u8, 20u8, 15u8, 7u8, 13u8, 26u8, 0u8, 25u8, 18u8, 6u8, 11u8, 13u8, 8u8, 21u8, 4u8, 20u8, 3u8, 17u8, 2u8, 29u8, 3u8, 12u8, 29u8, 3u8, 4u8, 15u8, 24u8, 20u8, 6u8, 14u8, 30u8, 22u8, 14u8, 12u8, 14u8, 10u8, 12u8, 28u8])
+    loc is .Some(ErrorLocation { from_end: 20u64, .. }) && p > 0u32
+}
+
+test "bech32: zero heap allocations in polymod and locate_errors" {
+    assert bech32_zero_alloc_hotpath()
+}
+
+test "bech32: bech32_encode_fe32, bech32_decode_fe32_unchecked_length, and error formatting" {
+    let hrp: Hrp = Hrp.parse("split")?
+    assert hrp.byte_at(0u64) == 115u8
+    let dec: Bech32FeDecoded = bech32_decode_fe32("split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w")?
+    assert bech32_encode_fe32(dec.hrp, dec.data.view_of(), .Bech32)? == "split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w"
+
+    let long_s: str = "abcd1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqrw9z3s"
+    let dec_long: Bech32FeDecoded = bech32_decode_fe32_unchecked_length(long_s)?
+    assert dec_long.hrp == Hrp.parse("abcd")? && dec_long.data.len() == 80u64
+
+    assert !Bech32Error.EmptyHrp.format().is_empty()
+    assert !Bech32Error.MixedCase.format().is_empty()
+    assert !Bech32Error.InvalidChecksum { residue: 42u32 }.format().is_empty()
+    assert !Bech32Error.InvalidWitnessVersion { version: 17u8 }.format().is_empty()
+    assert !Bech32Error.InvalidWitnessProgramLength { version: 0u8, length: 16u64 }.format().is_empty()
+}

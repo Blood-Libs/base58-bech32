@@ -1,0 +1,294 @@
+/// Comprehensive unit tests for Base58, Base58Check, and CB58 codecs.
+/// Ports all official vectors from `Nullus157/bs58-rs` (`tests/cases.rs`, `encode.rs`, `decode.rs`)
+/// plus Ripple, Flickr, Monero, CB58, custom alphabet validation, stress, and zero-alloc proofs.
+namespace base58_bech32
+
+priv const DIGITS_OF_PI: [u8; 128] = [
+    0x03u8, 0x24u8, 0x3Fu8, 0x6Au8, 0x88u8, 0x85u8, 0xA3u8, 0x08u8, 0xD3u8, 0x13u8, 0x19u8, 0x8Au8, 0x2Eu8, 0x03u8, 0x70u8, 0x73u8,
+    0x44u8, 0xA4u8, 0x09u8, 0x38u8, 0x22u8, 0x29u8, 0x9Fu8, 0x31u8, 0xD0u8, 0x08u8, 0x2Eu8, 0xFAu8, 0x98u8, 0xECu8, 0x4Eu8, 0x6Cu8,
+    0x89u8, 0x45u8, 0x28u8, 0x21u8, 0xE6u8, 0x38u8, 0xD0u8, 0x13u8, 0x77u8, 0xBEu8, 0x54u8, 0x66u8, 0xCFu8, 0x34u8, 0xE9u8, 0x0Cu8,
+    0x6Cu8, 0xC0u8, 0xACu8, 0x29u8, 0xB7u8, 0xC9u8, 0x7Cu8, 0x50u8, 0xDDu8, 0x3Fu8, 0x84u8, 0xD5u8, 0xB5u8, 0xB5u8, 0x47u8, 0x09u8,
+    0x17u8, 0x92u8, 0x16u8, 0xD5u8, 0xD9u8, 0x89u8, 0x79u8, 0xFBu8, 0x1Bu8, 0xD1u8, 0x31u8, 0x0Bu8, 0xA6u8, 0x98u8, 0xDFu8, 0xB5u8,
+    0xACu8, 0x2Fu8, 0xFDu8, 0x72u8, 0xDBu8, 0xD0u8, 0x1Au8, 0xDFu8, 0xB7u8, 0xB8u8, 0xE1u8, 0xAFu8, 0xEDu8, 0x6Au8, 0x26u8, 0x7Eu8,
+    0x96u8, 0xBAu8, 0x7Cu8, 0x90u8, 0x45u8, 0xF1u8, 0x2Cu8, 0x7Fu8, 0x99u8, 0x24u8, 0xA1u8, 0x99u8, 0x47u8, 0xB3u8, 0x91u8, 0x6Cu8,
+    0xF7u8, 0x08u8, 0x01u8, 0xF2u8, 0xE2u8, 0x85u8, 0x8Eu8, 0xFCu8, 0x16u8, 0x63u8, 0x69u8, 0x20u8, 0xD8u8, 0x71u8, 0x57u8, 0x4Eu8,
+]
+
+priv fn check_b58_case(raw: [u8], expected: str) fails { Base58Error } {
+    let encoded: str = encode(raw)
+    assert encoded == expected
+
+    let decoded: Vec<u8> = decode(expected)?
+    assert decoded.view_of() == raw
+
+    // Append mode into Vec<u8> preserves prefix.
+    let v: Vec<u8> = [0u8, 1u8, 2u8]
+    let w_enc: u64 = encode_into(raw, Alphabet.BITCOIN, mut v)
+    let exp_bytes: [u8] = expected
+    assert w_enc == exp_bytes.len
+    assert v.len() == 3u64 + exp_bytes.len
+    assert v.view_of()[0u64..3u64] == [0u8, 1u8, 2u8]
+    assert v.view_of()[3u64..v.len()] == exp_bytes
+
+    // Append mode on decode preserves prefix.
+    let dv: Vec<u8> = [9u8, 8u8, 7u8]
+    let w_dec: u64 = decode_into(exp_bytes, Alphabet.BITCOIN, mut dv)?
+    assert w_dec == raw.len
+    assert dv.view_of()[0u64..3u64] == [9u8, 8u8, 7u8]
+    assert dv.view_of()[3u64..dv.len()] == raw
+
+    // Exact-size slice encode & BufferTooSmall check.
+    let buf: [u8; 256] = [126u8; 256]
+    if exp_bytes.len > 0u64 {
+        let too_small: Result<u64, Base58Error> = try encode_into_slice(raw, Alphabet.BITCOIN, mut buf[0u64..(exp_bytes.len - 1u64)])
+        assert too_small is .Err(.BufferTooSmall { .. })
+        // Failed call must not partially overwrite the slice.
+        assert buf[0] == 126u8
+    }
+    let got_len: u64 = encode_into_slice(raw, Alphabet.BITCOIN, mut buf[0u64..exp_bytes.len])?
+    assert got_len == exp_bytes.len
+    assert buf[0u64..got_len] == exp_bytes
+    assert buf[got_len] == 126u8
+
+    // Exact-size slice decode & BufferTooSmall check.
+    let dbuf: [u8; 256] = [170u8; 256]
+    if raw.len > 0u64 {
+        let d_small: Result<u64, Base58Error> = try decode_into_slice(exp_bytes, Alphabet.BITCOIN, mut dbuf[0u64..(raw.len - 1u64)])
+        assert d_small is .Err(.BufferTooSmall { .. })
+        assert dbuf[0] == 170u8
+    }
+    let d_len: u64 = decode_into_slice(exp_bytes, Alphabet.BITCOIN, mut dbuf[0u64..raw.len])?
+    assert d_len == raw.len
+    assert dbuf[0u64..d_len] == raw
+    assert dbuf[d_len] == 170u8
+}
+
+test "bs58-rs: all official TEST_CASES vectors (empty, leading zeros, WIF, P2PKH, 128B Pi)" {
+    let empty: [u8; 0] = []
+    check_b58_case(empty, "")?
+    check_b58_case([0x61u8], "2g")?
+    check_b58_case([0x62u8, 0x62u8, 0x62u8], "a3gV")?
+    check_b58_case([0x63u8, 0x63u8, 0x63u8], "aPEr")?
+    check_b58_case([0x57u8, 0x2eu8, 0x47u8, 0x94u8], "3EFU7m")?
+    check_b58_case([0x10u8, 0xc8u8, 0x51u8, 0x1eu8], "Rt5zm")?
+    check_b58_case([0x51u8, 0x6bu8, 0x6fu8, 0xcdu8, 0x0fu8], "ABnLTmg")?
+    check_b58_case([0xbfu8, 0x4fu8, 0x89u8, 0x00u8, 0x1eu8, 0x67u8, 0x02u8, 0x74u8, 0xddu8], "3SEo3LWLoPntC")?
+    check_b58_case([0xecu8, 0xacu8, 0x89u8, 0xcau8, 0xd9u8, 0x39u8, 0x23u8, 0xc0u8, 0x23u8, 0x21u8], "EJDM8drfXA6uyA")?
+    check_b58_case([0u8; 10], "1111111111")?
+    check_b58_case([0xffu8; 10], "FPBt6CHo3fovdL")?
+    check_b58_case([0xffu8; 13], "NKioeUVktgzXLJ1B3t")?
+    check_b58_case([0xffu8; 16], "YcVfxkQb6JRzqk5kF2tNLv")?
+    check_b58_case(
+        [0x73u8, 0x69u8, 0x6du8, 0x70u8, 0x6cu8, 0x79u8, 0x20u8, 0x61u8, 0x20u8, 0x6cu8, 0x6fu8, 0x6eu8, 0x67u8, 0x20u8, 0x73u8, 0x74u8, 0x72u8, 0x69u8, 0x6eu8, 0x67u8],
+        "2cFupjhnEsSn59qHXstmK2ffpLv2",
+    )?
+    check_b58_case(
+        [0x00u8, 0xebu8, 0x15u8, 0x23u8, 0x1du8, 0xfcu8, 0xebu8, 0x60u8, 0x92u8, 0x58u8, 0x86u8, 0xb6u8, 0x7du8, 0x06u8, 0x52u8, 0x99u8, 0x92u8, 0x59u8, 0x15u8, 0xaeu8, 0xb1u8, 0x72u8, 0xc0u8, 0x66u8, 0x47u8],
+        "1NS17iag9jJgTHD1VXjvLCEnZuQ3rJDE9L",
+    )?
+    check_b58_case(
+        [0x00u8, 0x3cu8, 0x17u8, 0x6eu8, 0x65u8, 0x9bu8, 0xeau8, 0x0fu8, 0x29u8, 0xa3u8, 0xe9u8, 0xbfu8, 0x78u8, 0x80u8, 0xc1u8, 0x12u8, 0xb1u8, 0xb3u8, 0x1bu8, 0x4du8, 0xc8u8, 0x26u8, 0x26u8, 0x81u8, 0x87u8],
+        "16UjcYNBG9GTK4uq2f7yYEbuifqCzoLMGS",
+    )?
+    check_b58_case([0u8; 32], "11111111111111111111111111111111")?
+    check_b58_case(
+        [0x80u8, 0x11u8, 0x84u8, 0xcdu8, 0x2cu8, 0xddu8, 0x64u8, 0x0cu8, 0xa4u8, 0x2cu8, 0xfcu8, 0x3au8, 0x09u8, 0x1cu8, 0x51u8, 0xd5u8, 0x49u8, 0xb2u8, 0xf0u8, 0x16u8, 0xd4u8, 0x54u8, 0xb2u8, 0x77u8, 0x40u8, 0x19u8, 0xc2u8, 0xb2u8, 0xd2u8, 0xe0u8, 0x85u8, 0x29u8, 0xfdu8, 0x20u8, 0x6eu8, 0xc9u8, 0x7eu8],
+        "5Hx15HFGyep2CfPxsJKe2fXJsCVn5DEiyoeGGF6JZjGbTRnqfiD",
+    )?
+    check_b58_case(
+        DIGITS_OF_PI,
+        "KeThPkHTv5nsa4576Z47NqEtuSfUcKwv7YeueZ8dquGTDeBpimjGEZ1a7k1FCz8m8FEBcoJZjP5Aui6eKfPjdmGooHKtEPRbVotw6mRxNU3WbLtAH41mea9g8AB9Qe1DAFDReBWa67ZEP6ApWGhw9Dfr2vVXkLXEWj6W8HFApw4DKK",
+    )?
+}
+
+priv fn check_b58check_case(raw: [u8], expected: str) fails { Base58Error } {
+    assert encode_check(raw) == expected
+    let dec: Vec<u8> = decode_check(expected)?
+    assert dec.view_of() == raw
+    if raw.len > 0u64 {
+        assert encode_check_version(raw[0], raw[1u64..raw.len]) == expected
+        let dec_v: Vec<u8> = decode_check_version(expected, raw[0])?
+        assert dec_v.view_of() == raw
+    }
+}
+
+test "bs58-rs: all official CHECK_TEST_CASES vectors (Base58Check + version)" {
+    let empty: [u8; 0] = []
+    check_b58check_case(empty, "3QJmnh")?
+    check_b58check_case([0x31u8], "6bdbJ1U")?
+    check_b58check_case([0x39u8], "7VsrQCP")?
+    check_b58check_case([0x2du8, 0x31u8], "PWEu9GGN")?
+    check_b58check_case([0x31u8, 0x31u8], "RVnPfpC2")?
+    check_b58check_case([0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x39u8, 0x38u8, 0x37u8, 0x36u8, 0x30u8], "K5zqBMZZTzUbAZQgrt4")?
+    check_b58check_case(
+        [0x00u8, 0x9bu8, 0x41u8, 0x54u8, 0xbbu8, 0xf2u8, 0x03u8, 0xe4u8, 0x13u8, 0x0cu8, 0x4bu8, 0x86u8, 0x25u8, 0x93u8, 0x18u8, 0xa4u8, 0x98u8, 0x75u8, 0xddu8, 0x04u8, 0x56u8],
+        "1F9v11cupBVMpz3CrVfCppv9Rw2xEtU1c6",
+    )?
+    check_b58check_case(
+        [0x53u8, 0x25u8, 0xb1u8, 0xe2u8, 0x3bu8, 0x5bu8, 0x24u8, 0xf3u8, 0x47u8, 0xedu8, 0x19u8, 0xdeu8, 0x61u8, 0x23u8, 0x8au8, 0xf1u8, 0x4bu8, 0xc4u8, 0x71u8, 0xcau8, 0xa1u8, 0xa7u8, 0x7au8, 0xa5u8, 0x5du8, 0xb2u8, 0xa7u8, 0xafu8, 0x7du8, 0xaau8, 0x93u8, 0xaau8],
+        "dctKSXBbv2My3TGGUgTFjkxu1A9JM3Sscd5FydY4dkxnfwA7q",
+    )?
+    check_b58check_case(
+        DIGITS_OF_PI,
+        "371hJQw3jVfFQtQfQ1NnUFV4Z3i166yKJe3yyPAvJziEfUenJBD8SM6xGFop9cfCDCn4j9HcT9fS73jgGp8XZzYKmSxjxLcxfgETzg4BcDHLgHSynSFDGR5wJ58NkZSv2mVxvqVwG8hqxNFXrWms66ppx45yAjc7dYuBXqCPZ2GatCMmrhuX",
+    )?
+
+    // Explicit bs58-rs doc vectors.
+    let sample: [u8; 7] = [0x60u8, 0x65u8, 0xe7u8, 0x9bu8, 0xbau8, 0x2fu8, 0x78u8]
+    assert encode_check(sample) == "QuT57JNzzWTu7mW"
+    assert encode_check_version(42u8, sample) == "oP8aA4HEEyFxxYhp"
+    let dv: Vec<u8> = decode_check_version("oP8aA4HEEyFxxYhp", 42u8)?
+    assert dv.view_of() == [42u8, 0x60u8, 0x65u8, 0xe7u8, 0x9bu8, 0xbau8, 0x2fu8, 0x78u8]
+}
+
+test "bs58-rs: CB58 (Avalanche single-SHA256 tail-4) vectors" {
+    let sample: [u8; 7] = [0x60u8, 0x65u8, 0xe7u8, 0x9bu8, 0xbau8, 0x2fu8, 0x78u8]
+    assert encode_cb58_version(42u8, sample) == "oP8aA4HEEyChXhM2"
+    let dv: Vec<u8> = decode_cb58_version("oP8aA4HEEyChXhM2", 42u8)?
+    assert dv.view_of() == [42u8, 0x60u8, 0x65u8, 0xe7u8, 0x9bu8, 0xbau8, 0x2fu8, 0x78u8]
+
+    assert encode_cb58([0x2du8, 0x31u8]) == "PWHVMzdR"
+    assert decode_cb58("PWHVMzdR")?.view_of() == [0x2du8, 0x31u8]
+
+    // Corrupted CB58 checksum fails cleanly.
+    let bad: Result<Vec<u8>, Base58Error> = try decode_cb58("PWHVMzdS")
+    assert bad is .Err(.InvalidChecksum { .. })
+}
+
+test "bs58-rs: alphabets (Bitcoin, Monero, Ripple, Flickr, CB58, custom) and validation" {
+    // Verify every built-in alphabet roundtrips through Alphabet.new() identically.
+    assert Alphabet.new(Alphabet.BITCOIN.encode_table())? == Alphabet.BITCOIN
+    assert Alphabet.new(Alphabet.MONERO.encode_table())? == Alphabet.MONERO
+    assert Alphabet.new(Alphabet.RIPPLE.encode_table())? == Alphabet.RIPPLE
+    assert Alphabet.new(Alphabet.FLICKR.encode_table())? == Alphabet.FLICKR
+    assert Alphabet.new(Alphabet.CB58.encode_table())? == Alphabet.CB58
+    assert Alphabet.BITCOIN.zero_byte() == 49u8 // '1'
+    assert Alphabet.RIPPLE.zero_byte() == 114u8 // 'r'
+
+    // bs58-rs Ripple <-> Flickr <-> Custom examples.
+    let ripple_raw: Vec<u8> = decode_with("he11owor1d", Alphabet.RIPPLE)?
+    assert ripple_raw.view_of() == [0x60u8, 0x65u8, 0xe7u8, 0x9bu8, 0xbau8, 0x2fu8, 0x78u8]
+    assert encode_with(ripple_raw.view_of(), Alphabet.RIPPLE) == "he11owor1d"
+    assert encode_with(ripple_raw.view_of(), Alphabet.FLICKR) == "4DSSNaN1SC"
+    assert decode_with("4DSSNaN1SC", Alphabet.FLICKR)?.view_of() == ripple_raw.view_of()
+
+    // Leading zeros under Ripple use 'r'.
+    assert encode_with([0u8, 0u8, 1u8], Alphabet.RIPPLE) == "rrp"
+    assert decode_with("rrp", Alphabet.RIPPLE)?.view_of() == [0u8, 0u8, 1u8]
+
+    // Custom ASCII alphabet from bs58-rs docs.
+    let custom: Alphabet = Alphabet.from_str(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXY")?
+    assert encode_with(ripple_raw.view_of(), custom) == "#ERRN)N RD"
+    assert decode_with("#ERRN)N RD", custom)?.view_of() == ripple_raw.view_of()
+
+    // Alphabet validation errors.
+    let short: Result<Alphabet, AlphabetError> = try Alphabet.from_str("abc")
+    assert short is .Err(.InvalidLength { found: 3u64 })
+
+    let dup: Result<Alphabet, AlphabetError> = try Alphabet.from_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert dup is .Err(.DuplicateCharacter { byte: 97u8, first: 0u64, second: 1u64 })
+
+    let bad_bytes: [u8; 58] = Alphabet.BITCOIN.encode_table()
+    bad_bytes[17] = 200u8
+    let non_ascii: Result<Alphabet, AlphabetError> = try Alphabet.new(bad_bytes)
+    assert non_ascii is .Err(.NonAsciiCharacter { index: 17u64, byte: 200u8 })
+}
+
+test "bs58-rs: decode error handling and buffer restoration on checksum failure" {
+    let e_char: Result<Vec<u8>, Base58Error> = try decode("123456789abcd!efghij")
+    assert e_char is .Err(.InvalidCharacter { byte: 33u8, index: 13u64 })
+
+    let e_l: Result<Vec<u8>, Base58Error> = try decode("hello world")
+    assert e_l is .Err(.InvalidCharacter { byte: 108u8, index: 2u64 })
+
+    let e_non_ascii: Result<Vec<u8>, Base58Error> = try decode("he11o\u{00e9}")
+    assert e_non_ascii is .Err(.NonAsciiCharacter { index: 5u64 })
+
+    let e_ver: Result<Vec<u8>, Base58Error> = try decode_check_version("K5zqBMZZTzUbAZQgrt4", 0x01u8)
+    assert e_ver is .Err(.InvalidVersion { version: 0x31u8, expected: 0x01u8 })
+
+    let e_no_ver: Result<Vec<u8>, Base58Error> = try decode_check_version("3QJmnh", 0x00u8)
+    assert e_no_ver is .Err(.NoVersion)
+
+    let e_no_chk: Result<Vec<u8>, Base58Error> = try decode_check("111")
+    assert e_no_chk is .Err(.NoChecksum)
+
+    let e_bad_chk: Result<Vec<u8>, Base58Error> = try decode_check("PWEu9GGM")
+    assert e_bad_chk is .Err(.InvalidChecksum { .. })
+
+    // decode_check_into restores caller buffer length on checksum error.
+    let buf: Vec<u8> = [0xdeu8, 0xadu8]
+    let bad_in: [u8] = "PWEu9GGM"
+    let r: Result<u64, Base58Error> = try decode_check_into(bad_in, Alphabet.BITCOIN, mut buf)
+    assert r is .Err(.InvalidChecksum { .. })
+    assert buf.view_of() == [0xdeu8, 0xadu8]
+
+    // Error format strings are non-empty.
+    assert !Base58Error.NoChecksum.format().is_empty()
+    assert !Base58Error.NoVersion.format().is_empty()
+    assert !AlphabetError.InvalidLength { found: 5u64 }.format().is_empty()
+}
+
+test "base58: stress roundtrip 0..=160 bytes crossing stack (112B) to heap boundary" {
+    let raw: [u8; 160] = [0xffu8; 160]
+    let step: u64 = 0u64
+    while step <= 160u64 {
+        let slice: [u8] = raw[0u64..step]
+        let s: str = encode(slice)
+        assert decode(s)?.view_of() == slice
+        if step <= 140u64 {
+            let sc: str = encode_check(slice)
+            assert decode_check(sc)?.view_of() == slice
+            let scv: str = encode_check_version(255u8, slice)
+            let dv: Vec<u8> = decode_check_version(scv, 255u8)?
+            assert dv.len() == step + 1u64
+            assert dv.view_of()[0] == 255u8
+            assert dv.view_of()[1u64..dv.len()] == slice
+        }
+        step += if step < 120u64 && step > 105u64 { 1u64 } else { 7u64 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn b58_zero_alloc_hotpath() -> bool {
+    let payload: [u8; 25] = [
+        0x00u8, 0xebu8, 0x15u8, 0x23u8, 0x1du8, 0xfcu8, 0xebu8, 0x60u8, 0x92u8, 0x58u8,
+        0x86u8, 0xb6u8, 0x7du8, 0x06u8, 0x52u8, 0x99u8, 0x92u8, 0x59u8, 0x15u8, 0xaeu8,
+        0xb1u8, 0x72u8, 0xc0u8, 0x66u8, 0x47u8,
+    ]
+    let enc_buf: [u8; 64] = [0u8; 64]
+    let dec_buf: [u8; 64] = [0u8; 64]
+    let e_res: Result<u64, Base58Error> = try encode_into_slice(payload, Alphabet.BITCOIN, mut enc_buf)
+    let .Ok(elen) = e_res else { return false }
+    let d_res: Result<u64, Base58Error> = try decode_into_slice(enc_buf[0u64..elen], Alphabet.BITCOIN, mut dec_buf)
+    let .Ok(dlen) = d_res else { return false }
+    let c_res: Result<u64, Base58Error> = try encode_check_into_slice(payload[0u64..21u64], Alphabet.BITCOIN, mut enc_buf)
+    dlen == 25u64 && dec_buf[0u64..25u64] == payload && c_res.is_ok()
+}
+
+test "base58: zero heap allocations on stack-sized encode_into_slice, decode_into_slice, encode_check_into_slice" {
+    assert b58_zero_alloc_hotpath()
+}
+
+test "base58: encode_into_bytes, decode_into_bytes, and encode_check_version_into_slice" {
+    let raw: [u8; 7] = [0x60u8, 0x65u8, 0xe7u8, 0x9bu8, 0xbau8, 0x2fu8, 0x78u8]
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    b.push_str("prefix:")
+    let w1: u64 = encode_into_bytes(raw, Alphabet.RIPPLE, mut b)
+    assert w1 == 10u64
+    assert b.to_str()? == "prefix:he11owor1d"
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    out.push_byte(0xaau8)
+    let rip_in: [u8] = "he11owor1d"
+    let w2: u64 = decode_into_bytes(rip_in, Alphabet.RIPPLE, mut out)?
+    assert w2 == 7u64
+    assert out.view_of()[0] == 0xaau8
+    assert out.view_of()[1u64..8u64] == raw
+
+    let slice_buf: [u8; 32] = [0u8; 32]
+    let w3: u64 = encode_check_version_into_slice(42u8, raw, Alphabet.BITCOIN, mut slice_buf)?
+    let exp: [u8] = "oP8aA4HEEyFxxYhp"
+    assert w3 == exp.len
+    assert slice_buf[0u64..w3] == exp
+}

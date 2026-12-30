@@ -1,0 +1,9 @@
+/// Pure Blood Base58/Base58Check/CB58, Bech32/Bech32m/SegWit (BIP-173/350/341) with BCH error
+/// location/correction, Crockford Base32, Z-Base32, Z85 (ZeroMQ RFC 32), and Ascii85/Adobe85 codecs.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "base58_bech32"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

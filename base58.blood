@@ -1,0 +1,1036 @@
+/// High-performance Base58, Base58Check (double-SHA256), and CB58 (Avalanche single-SHA256) codecs.
+///
+/// Uses chunked `2^32 <-> 58^5` limb arithmetic in `u64` (20x fewer inner-loop iterations than
+/// byte-at-a-time conversion, zero division in the decode inner loop, and zero heap temporaries
+/// via a 32-limb stack fast path covering inputs up to 112 bytes / 170 Base58 chars).
+namespace base58_bech32
+
+/// Invalid sentinel byte returned by 256-byte O(1) decode lookup tables.
+priv const B58_INVALID: u8 = 255u8
+
+/// `58^5 = 656_356_768` (`< 2^30`), fits in `u32` and guarantees `(2^32 - 1) * 58^5 < 2^62 < u64::MAX`.
+priv const BASE58_POW5: u64 = 656_356_768u64
+
+/// Powers of 58 from `58^0` to `58^5` for partial final decode chunks.
+priv const BASE58_POW: [u64; 6] = [
+    1u64, 58u64, 3_364u64, 195_112u64, 11_316_496u64, 656_356_768u64,
+]
+
+/// Stack limb buffer capacity (`32` limbs covers up to 112 raw bytes on encode and 170 chars on decode).
+priv const B58_STACK_LIMBS: u64 = 32u64
+
+/// Maximum non-zero input bytes handled on the zero-allocation stack path during encoding.
+priv const B58_STACK_ENCODE_MAX_BYTES: u64 = 112u64
+
+/// Maximum non-zero Base58 characters handled on the zero-allocation stack path during decoding.
+priv const B58_STACK_DECODE_MAX_CHARS: u64 = 170u64
+
+/// Length in bytes of Base58Check and CB58 checksums.
+pub const CHECKSUM_LEN: u64 = 4u64
+
+priv const B58_BITCOIN_ENC: [u8; 58] = [
+    49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8,
+    72u8, 74u8, 75u8, 76u8, 77u8, 78u8, 80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8,
+    90u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8, 105u8, 106u8, 107u8, 109u8, 110u8, 111u8, 112u8,
+    113u8, 114u8, 115u8, 116u8, 117u8, 118u8, 119u8, 120u8, 121u8, 122u8,
+]
+
+priv const B58_BITCOIN_DEC: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 255u8, 17u8, 18u8, 19u8, 20u8, 21u8, 255u8,
+    22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 255u8, 44u8, 45u8, 46u8,
+    47u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+priv const B58_RIPPLE_ENC: [u8; 58] = [
+    114u8, 112u8, 115u8, 104u8, 110u8, 97u8, 102u8, 51u8, 57u8, 119u8, 66u8, 85u8, 68u8, 78u8, 69u8, 71u8,
+    72u8, 74u8, 75u8, 76u8, 77u8, 52u8, 80u8, 81u8, 82u8, 83u8, 84u8, 55u8, 86u8, 87u8, 88u8, 89u8,
+    90u8, 50u8, 98u8, 99u8, 100u8, 101u8, 67u8, 103u8, 54u8, 53u8, 106u8, 107u8, 109u8, 56u8, 111u8, 70u8,
+    113u8, 105u8, 49u8, 116u8, 117u8, 118u8, 65u8, 120u8, 121u8, 122u8,
+]
+
+priv const B58_RIPPLE_DEC: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 50u8, 33u8, 7u8, 21u8, 41u8, 40u8, 27u8, 45u8, 8u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 54u8, 10u8, 38u8, 12u8, 14u8, 47u8, 15u8, 16u8, 255u8, 17u8, 18u8, 19u8, 20u8, 13u8, 255u8,
+    22u8, 23u8, 24u8, 25u8, 26u8, 11u8, 28u8, 29u8, 30u8, 31u8, 32u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 5u8, 34u8, 35u8, 36u8, 37u8, 6u8, 39u8, 3u8, 49u8, 42u8, 43u8, 255u8, 44u8, 4u8, 46u8,
+    1u8, 48u8, 0u8, 2u8, 51u8, 52u8, 53u8, 9u8, 55u8, 56u8, 57u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+priv const B58_FLICKR_ENC: [u8; 58] = [
+    49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8, 103u8,
+    104u8, 105u8, 106u8, 107u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8, 118u8, 119u8, 120u8,
+    121u8, 122u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 74u8, 75u8, 76u8, 77u8, 78u8, 80u8,
+    81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8, 90u8,
+]
+
+priv const B58_FLICKR_DEC: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 255u8, 42u8, 43u8, 44u8, 45u8, 46u8, 255u8,
+    47u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 255u8, 20u8, 21u8, 22u8,
+    23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8, 33u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+/// A validated Base58 alphabet with an O(1) 256-byte reverse lookup table.
+@derive(Eq)
+pub struct Alphabet {
+    priv encode: [u8; 58],
+    priv decode: [u8; 256],
+}
+
+/// Standard Bitcoin / IPFS / Solana Base58 alphabet (`123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz`).
+pub const Alphabet.BITCOIN: Alphabet = Alphabet { encode: B58_BITCOIN_ENC, decode: B58_BITCOIN_DEC }
+
+/// Monero Base58 alphabet (identical symbol chart to Bitcoin).
+pub const Alphabet.MONERO: Alphabet = Alphabet { encode: B58_BITCOIN_ENC, decode: B58_BITCOIN_DEC }
+
+/// Ripple / XRP Ledger Base58 alphabet (`rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz`).
+pub const Alphabet.RIPPLE: Alphabet = Alphabet { encode: B58_RIPPLE_ENC, decode: B58_RIPPLE_DEC }
+
+/// Flickr short-URL Base58 alphabet (`123456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ`).
+pub const Alphabet.FLICKR: Alphabet = Alphabet { encode: B58_FLICKR_ENC, decode: B58_FLICKR_DEC }
+
+/// Avalanche CB58 alphabet (uses the standard Bitcoin Base58 symbol chart).
+pub const Alphabet.CB58: Alphabet = Alphabet { encode: B58_BITCOIN_ENC, decode: B58_BITCOIN_DEC }
+
+/// Construct and validate a custom 58-byte ASCII Base58 alphabet.
+/// Fails if `base.len != 58`, if any byte is non-ASCII (`>= 128`), or if any symbol repeats.
+pub fn Alphabet.new(base: [u8]) -> Alphabet fails { AlphabetError } {
+    if base.len != 58u64 {
+        fail AlphabetError.InvalidLength { found: base.len }
+    }
+    let enc: [u8; 58] = [0u8; 58]
+    let dec: [u8; 256] = [B58_INVALID; 256]
+    for i in 0u64..58u64 {
+        let b: u8 = base[i]
+        if b >= 128u8 {
+            fail AlphabetError.NonAsciiCharacter { index: i, byte: b }
+        }
+        let existing: u8 = dec[b.to_u64()]
+        if existing != B58_INVALID {
+            fail AlphabetError.DuplicateCharacter {
+                byte: b,
+                first: existing.to_u64(),
+                second: i,
+            }
+        }
+        enc[i] = b
+        dec[b.to_u64()] = i.to_u8()
+    }
+    Alphabet { encode: enc, decode: dec }
+}
+
+/// Construct and validate a custom Base58 alphabet from a 58-character ASCII string.
+pub fn Alphabet.from_str(s: str) -> Alphabet fails { AlphabetError } {
+    let bytes: [u8] = s
+    Alphabet.new(bytes)?
+}
+
+/// Return the 58-byte forward encoding symbol table.
+@inline
+pub fn Alphabet.encode_table(a: Alphabet) -> [u8; 58] {
+    a.encode
+}
+
+/// Return the zero-value symbol byte (index `0`, e.g. `'1'` for Bitcoin, `'r'` for Ripple).
+@inline
+pub fn Alphabet.zero_byte(a: Alphabet) -> u8 {
+    a.encode[0]
+}
+
+/// Upper bound on Base58 encoded length for `len` input bytes (`ceil(len * log_58(256)) <= len + (len + 1) / 2`).
+@inline
+pub fn max_encoded_len(len: u64) -> u64 {
+    len + (len + 1u64) / 2u64
+}
+
+// --- Chunked Base58 internal engine (2^32 <-> 58^5) ---
+
+/// Convert non-zero input bytes `input[start..input.len]` into little-endian base-`58^5` `u32` limbs.
+/// Returns the number of populated limbs (guaranteed `>= 1` when `start < input.len`).
+priv fn b58_bytes_to_limbs(input: [u8], start: u64, mut limbs: [u32]) -> u64 {
+    let nz_len: u64 = input.len - start
+    let rem: u64 = nz_len & 3u64
+    let num_limbs: u64 = 0u64
+    let off: u64 = start
+
+    if rem > 0u64 {
+        let first_val: u32 = 0u32
+        for i in 0u64..rem {
+            first_val = (first_val << 8u32) | input[off + i].to_u32()
+        }
+        limbs[0] = first_val
+        num_limbs = 1u64
+        off += rem
+    }
+
+    while off < input.len {
+        let word: u32 = std.bytes.load_u32_le(input, off).swap_bytes()
+        let carry: u64 = word.to_u64()
+        for j in 0u64..num_limbs {
+            let acc: u64 = (limbs[j].to_u64() << 32u64) + carry
+            let q: u64 = acc / BASE58_POW5
+            limbs[j] = (acc - q * BASE58_POW5).to_u32()
+            carry = q
+        }
+        while carry > 0u64 {
+            let q: u64 = carry / BASE58_POW5
+            limbs[num_limbs] = (carry - q * BASE58_POW5).to_u32()
+            num_limbs += 1u64
+            carry = q
+        }
+        off += 4u64
+    }
+
+    num_limbs
+}
+
+/// Unpack the most-significant base-`58^5` limb (`> 0`) into `buf[5 - count .. 5]` and return `count` (`1..=5`).
+@inline
+priv fn b58_unpack_top(top: u32, alpha: Alphabet, mut buf: [u8; 5]) -> u64 {
+    let v: u32 = top
+    let count: u64 = 0u64
+    while v > 0u32 {
+        let q: u32 = v / 58u32
+        let r: u32 = v - q * 58u32
+        count += 1u64
+        buf[5u64 - count] = alpha.encode[r.to_u64()]
+        v = q
+    }
+    count
+}
+
+/// Unpack a full base-`58^5` limb into exactly 5 Base58 ASCII bytes at `dst[0..5]`.
+@inline
+priv fn b58_unpack_5(limb: u32, alpha: Alphabet, mut dst: [u8; 5]) {
+    let q4: u32 = limb / 58u32
+    dst[4] = alpha.encode[(limb - q4 * 58u32).to_u64()]
+    let q3: u32 = q4 / 58u32
+    dst[3] = alpha.encode[(q4 - q3 * 58u32).to_u64()]
+    let q2: u32 = q3 / 58u32
+    dst[2] = alpha.encode[(q3 - q2 * 58u32).to_u64()]
+    let q1: u32 = q2 / 58u32
+    dst[1] = alpha.encode[(q2 - q1 * 58u32).to_u64()]
+    dst[0] = alpha.encode[q1.to_u64()]
+}
+
+/// Emit encoded Base58 limbs directly into a `Vec<u8>` in big-endian output order (no reverse pass).
+priv fn b58_emit_limbs_vec(leading_zeros: u64, limbs: [u32], num_limbs: u64, alpha: Alphabet, mut out: Vec<u8>) -> u64 {
+    let zero_ch: u8 = alpha.encode[0]
+    if num_limbs == 0u64 {
+        out.reserve(leading_zeros)
+        for _ in 0u64..leading_zeros {
+            out.push(zero_ch)
+        }
+        return leading_zeros
+    }
+
+    let top_buf: [u8; 5] = [0u8; 5]
+    let top_len: u64 = b58_unpack_top(limbs[num_limbs - 1u64], alpha, mut top_buf)
+    let total_len: u64 = leading_zeros + top_len + (num_limbs - 1u64) * 5u64
+    out.reserve(total_len)
+
+    for _ in 0u64..leading_zeros {
+        out.push(zero_ch)
+    }
+    let top_start: u64 = 5u64 - top_len
+    for i in top_start..5u64 {
+        out.push(top_buf[i])
+    }
+
+    let chunk: [u8; 5] = [0u8; 5]
+    if num_limbs > 1u64 {
+        let k: u64 = num_limbs - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            b58_unpack_5(limbs[k], alpha, mut chunk)
+            out.push(chunk[0])
+            out.push(chunk[1])
+            out.push(chunk[2])
+            out.push(chunk[3])
+            out.push(chunk[4])
+        }
+    }
+    total_len
+}
+
+/// Emit encoded Base58 limbs directly into a `std.bytes.Bytes` buffer in big-endian order.
+priv fn b58_emit_limbs_bytes(leading_zeros: u64, limbs: [u32], num_limbs: u64, alpha: Alphabet, mut out: std.bytes.Bytes) -> u64 {
+    let zero_ch: u8 = alpha.encode[0]
+    if num_limbs == 0u64 {
+        out.reserve(leading_zeros)
+        for _ in 0u64..leading_zeros {
+            out.push_byte(zero_ch)
+        }
+        return leading_zeros
+    }
+
+    let top_buf: [u8; 5] = [0u8; 5]
+    let top_len: u64 = b58_unpack_top(limbs[num_limbs - 1u64], alpha, mut top_buf)
+    let total_len: u64 = leading_zeros + top_len + (num_limbs - 1u64) * 5u64
+    out.reserve(total_len)
+
+    for _ in 0u64..leading_zeros {
+        out.push_byte(zero_ch)
+    }
+    let top_start: u64 = 5u64 - top_len
+    for i in top_start..5u64 {
+        out.push_byte(top_buf[i])
+    }
+
+    let chunk: [u8; 5] = [0u8; 5]
+    if num_limbs > 1u64 {
+        let k: u64 = num_limbs - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            b58_unpack_5(limbs[k], alpha, mut chunk)
+            out.push_byte(chunk[0])
+            out.push_byte(chunk[1])
+            out.push_byte(chunk[2])
+            out.push_byte(chunk[3])
+            out.push_byte(chunk[4])
+        }
+    }
+    total_len
+}
+
+/// Emit encoded Base58 limbs directly into a fixed output slice `[u8]`, failing before writing if too small.
+priv fn b58_emit_limbs_slice(leading_zeros: u64, limbs: [u32], num_limbs: u64, alpha: Alphabet, mut out: [u8]) -> u64 fails { Base58Error } {
+    let zero_ch: u8 = alpha.encode[0]
+    if num_limbs == 0u64 {
+        if leading_zeros > out.len {
+            fail Base58Error.BufferTooSmall { needed: leading_zeros, available: out.len }
+        }
+        for i in 0u64..leading_zeros {
+            out[i] = zero_ch
+        }
+        return leading_zeros
+    }
+
+    let top_buf: [u8; 5] = [0u8; 5]
+    let top_len: u64 = b58_unpack_top(limbs[num_limbs - 1u64], alpha, mut top_buf)
+    let total_len: u64 = leading_zeros + top_len + (num_limbs - 1u64) * 5u64
+    if total_len > out.len {
+        fail Base58Error.BufferTooSmall { needed: total_len, available: out.len }
+    }
+
+    let pos: u64 = 0u64
+    for _ in 0u64..leading_zeros {
+        out[pos] = zero_ch
+        pos += 1u64
+    }
+    let top_start: u64 = 5u64 - top_len
+    for i in top_start..5u64 {
+        out[pos] = top_buf[i]
+        pos += 1u64
+    }
+
+    let chunk: [u8; 5] = [0u8; 5]
+    if num_limbs > 1u64 {
+        let k: u64 = num_limbs - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            b58_unpack_5(limbs[k], alpha, mut chunk)
+            out[pos] = chunk[0]
+            out[pos + 1u64] = chunk[1]
+            out[pos + 2u64] = chunk[2]
+            out[pos + 3u64] = chunk[3]
+            out[pos + 4u64] = chunk[4]
+            pos += 5u64
+        }
+    }
+    total_len
+}
+
+/// Convert non-zero Base58 ASCII bytes `input[start..input.len]` into little-endian base-`2^32` `u32` limbs.
+/// Uses 5-character `58^5` chunks with zero division in the inner loop.
+priv fn b58_chars_to_limbs(input: [u8], start: u64, alpha: Alphabet, mut limbs: [u32]) -> u64 fails { Base58Error } {
+    let num_limbs: u64 = 0u64
+    let off: u64 = start
+
+    while off < input.len {
+        let remaining: u64 = input.len - off
+        let chunk_len: u64 = if remaining >= 5u64 { 5u64 } else { remaining }
+        let chunk_val: u64 = 0u64
+        for i in 0u64..chunk_len {
+            let idx: u64 = off + i
+            let c: u8 = input[idx]
+            let d: u8 = alpha.decode[c.to_u64()]
+            if d == B58_INVALID {
+                if c >= 128u8 {
+                    fail Base58Error.NonAsciiCharacter { index: idx }
+                }
+                fail Base58Error.InvalidCharacter { byte: c, index: idx }
+            }
+            chunk_val = chunk_val * 58u64 + d.to_u64()
+        }
+
+        let mul: u64 = BASE58_POW[chunk_len]
+        let carry: u64 = chunk_val
+        for j in 0u64..num_limbs {
+            let acc: u64 = limbs[j].to_u64() * mul + carry
+            limbs[j] = (acc & 0xffff_ffffu64).to_u32()
+            carry = acc >> 32u64
+        }
+        if carry > 0u64 {
+            limbs[num_limbs] = carry.to_u32()
+            num_limbs += 1u64
+        }
+        off += chunk_len
+    }
+
+    num_limbs
+}
+
+/// Number of significant big-endian bytes in a non-zero `u32` (`1..=4`).
+@inline
+priv fn u32_be_len(v: u32) -> u64 {
+    if v >= 0x0100_0000u32 {
+        4u64
+    } else if v >= 0x0001_0000u32 {
+        3u64
+    } else if v >= 0x0000_0100u32 {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+/// Emit decoded base-`2^32` limbs into a `Vec<u8>` in big-endian byte order.
+priv fn b58_emit_decoded_vec(leading_zeros: u64, limbs: [u32], num_limbs: u64, mut out: Vec<u8>) -> u64 {
+    if num_limbs == 0u64 {
+        out.reserve(leading_zeros)
+        for _ in 0u64..leading_zeros {
+            out.push(0u8)
+        }
+        return leading_zeros
+    }
+
+    let top: u32 = limbs[num_limbs - 1u64]
+    let top_len: u64 = u32_be_len(top)
+    let total_len: u64 = leading_zeros + top_len + (num_limbs - 1u64) * 4u64
+    out.reserve(total_len)
+
+    for _ in 0u64..leading_zeros {
+        out.push(0u8)
+    }
+    if top_len == 4u64 {
+        out.push(((top >> 24u32) & 0xffu32).to_u8())
+    }
+    if top_len >= 3u64 {
+        out.push(((top >> 16u32) & 0xffu32).to_u8())
+    }
+    if top_len >= 2u64 {
+        out.push(((top >> 8u32) & 0xffu32).to_u8())
+    }
+    out.push((top & 0xffu32).to_u8())
+
+    if num_limbs > 1u64 {
+        let k: u64 = num_limbs - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            let w: u32 = limbs[k]
+            out.push(((w >> 24u32) & 0xffu32).to_u8())
+            out.push(((w >> 16u32) & 0xffu32).to_u8())
+            out.push(((w >> 8u32) & 0xffu32).to_u8())
+            out.push((w & 0xffu32).to_u8())
+        }
+    }
+    total_len
+}
+
+/// Emit decoded base-`2^32` limbs into a `std.bytes.Bytes` buffer in big-endian byte order.
+priv fn b58_emit_decoded_bytes(leading_zeros: u64, limbs: [u32], num_limbs: u64, mut out: std.bytes.Bytes) -> u64 {
+    if num_limbs == 0u64 {
+        out.reserve(leading_zeros)
+        for _ in 0u64..leading_zeros {
+            out.push_byte(0u8)
+        }
+        return leading_zeros
+    }
+
+    let top: u32 = limbs[num_limbs - 1u64]
+    let top_len: u64 = u32_be_len(top)
+    let total_len: u64 = leading_zeros + top_len + (num_limbs - 1u64) * 4u64
+    out.reserve(total_len)
+
+    for _ in 0u64..leading_zeros {
+        out.push_byte(0u8)
+    }
+    if top_len == 4u64 {
+        out.push_byte(((top >> 24u32) & 0xffu32).to_u8())
+    }
+    if top_len >= 3u64 {
+        out.push_byte(((top >> 16u32) & 0xffu32).to_u8())
+    }
+    if top_len >= 2u64 {
+        out.push_byte(((top >> 8u32) & 0xffu32).to_u8())
+    }
+    out.push_byte((top & 0xffu32).to_u8())
+
+    if num_limbs > 1u64 {
+        let k: u64 = num_limbs - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            out.push_u32_be(limbs[k])
+        }
+    }
+    total_len
+}
+
+/// Emit decoded base-`2^32` limbs into a fixed `[u8]` slice, failing before writing if too small.
+priv fn b58_emit_decoded_slice(leading_zeros: u64, limbs: [u32], num_limbs: u64, mut out: [u8]) -> u64 fails { Base58Error } {
+    if num_limbs == 0u64 {
+        if leading_zeros > out.len {
+            fail Base58Error.BufferTooSmall { needed: leading_zeros, available: out.len }
+        }
+        for i in 0u64..leading_zeros {
+            out[i] = 0u8
+        }
+        return leading_zeros
+    }
+
+    let top: u32 = limbs[num_limbs - 1u64]
+    let top_len: u64 = u32_be_len(top)
+    let total_len: u64 = leading_zeros + top_len + (num_limbs - 1u64) * 4u64
+    if total_len > out.len {
+        fail Base58Error.BufferTooSmall { needed: total_len, available: out.len }
+    }
+
+    let pos: u64 = 0u64
+    for _ in 0u64..leading_zeros {
+        out[pos] = 0u8
+        pos += 1u64
+    }
+    if top_len == 4u64 {
+        out[pos] = ((top >> 24u32) & 0xffu32).to_u8()
+        pos += 1u64
+    }
+    if top_len >= 3u64 {
+        out[pos] = ((top >> 16u32) & 0xffu32).to_u8()
+        pos += 1u64
+    }
+    if top_len >= 2u64 {
+        out[pos] = ((top >> 8u32) & 0xffu32).to_u8()
+        pos += 1u64
+    }
+    out[pos] = (top & 0xffu32).to_u8()
+    pos += 1u64
+
+    if num_limbs > 1u64 {
+        let k: u64 = num_limbs - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            std.bytes.store_u32_be_slice(mut out, pos, limbs[k])
+            pos += 4u64
+        }
+    }
+    total_len
+}
+
+// --- Public Base58 raw encode / decode API ---
+
+/// Encode `input` into Base58 using the standard Bitcoin alphabet.
+pub fn encode(input: [u8]) -> str {
+    encode_with(input, Alphabet.BITCOIN)
+}
+
+/// Encode `input` into Base58 using `alpha`.
+pub fn encode_with(input: [u8], alpha: Alphabet) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max_encoded_len(input.len))
+    let _ = encode_into_bytes(input, alpha, mut buf)
+    // All Alphabet symbols are validated ASCII (< 128), so UTF-8 conversion is infallible.
+    buf.into_str() ?? ""
+}
+
+/// Append Base58-encoded ASCII bytes of `input` (using `alpha`) directly into `out`, returning bytes written.
+pub fn encode_into(input: [u8], alpha: Alphabet, mut out: Vec<u8>) -> u64 {
+    let leading_zeros: u64 = 0u64
+    while leading_zeros < input.len && input[leading_zeros] == 0u8 {
+        leading_zeros += 1u64
+    }
+    if leading_zeros == input.len {
+        let empty: [u32; 1] = [0u32; 1]
+        return b58_emit_limbs_vec(leading_zeros, empty, 0u64, alpha, mut out)
+    }
+
+    let nz_len: u64 = input.len - leading_zeros
+    if nz_len <= B58_STACK_ENCODE_MAX_BYTES {
+        let limbs: [u32; 32] = [0u32; 32]
+        let num_limbs: u64 = b58_bytes_to_limbs(input, leading_zeros, mut limbs)
+        return b58_emit_limbs_vec(leading_zeros, limbs, num_limbs, alpha, mut out)
+    }
+
+    let max_limbs: u64 = (nz_len * 138u64 / 100u64 + 10u64) / 5u64 + 2u64
+    let limbs: Vec<u32> = Vec.filled<u32>(max_limbs, 0u32)
+    let num_limbs: u64 = b58_bytes_to_limbs(input, leading_zeros, mut limbs.slice_mut(0u64, max_limbs))
+    b58_emit_limbs_vec(leading_zeros, limbs.view_of(), num_limbs, alpha, mut out)
+}
+
+/// Append Base58-encoded ASCII bytes of `input` (using `alpha`) directly into `std.bytes.Bytes`.
+pub fn encode_into_bytes(input: [u8], alpha: Alphabet, mut out: std.bytes.Bytes) -> u64 {
+    let leading_zeros: u64 = 0u64
+    while leading_zeros < input.len && input[leading_zeros] == 0u8 {
+        leading_zeros += 1u64
+    }
+    if leading_zeros == input.len {
+        let empty: [u32; 1] = [0u32; 1]
+        return b58_emit_limbs_bytes(leading_zeros, empty, 0u64, alpha, mut out)
+    }
+
+    let nz_len: u64 = input.len - leading_zeros
+    if nz_len <= B58_STACK_ENCODE_MAX_BYTES {
+        let limbs: [u32; 32] = [0u32; 32]
+        let num_limbs: u64 = b58_bytes_to_limbs(input, leading_zeros, mut limbs)
+        return b58_emit_limbs_bytes(leading_zeros, limbs, num_limbs, alpha, mut out)
+    }
+
+    let max_limbs: u64 = (nz_len * 138u64 / 100u64 + 10u64) / 5u64 + 2u64
+    let limbs: Vec<u32> = Vec.filled<u32>(max_limbs, 0u32)
+    let num_limbs: u64 = b58_bytes_to_limbs(input, leading_zeros, mut limbs.slice_mut(0u64, max_limbs))
+    b58_emit_limbs_bytes(leading_zeros, limbs.view_of(), num_limbs, alpha, mut out)
+}
+
+/// Write Base58-encoded ASCII bytes of `input` into a fixed slice `out[0..written]` (zero heap allocations for `<= 112` non-zero bytes).
+pub fn encode_into_slice(input: [u8], alpha: Alphabet, mut out: [u8]) -> u64 fails { Base58Error } {
+    let leading_zeros: u64 = 0u64
+    while leading_zeros < input.len && input[leading_zeros] == 0u8 {
+        leading_zeros += 1u64
+    }
+    if leading_zeros == input.len {
+        let empty: [u32; 1] = [0u32; 1]
+        return b58_emit_limbs_slice(leading_zeros, empty, 0u64, alpha, mut out)?
+    }
+
+    let nz_len: u64 = input.len - leading_zeros
+    if nz_len <= B58_STACK_ENCODE_MAX_BYTES {
+        let limbs: [u32; 32] = [0u32; 32]
+        let num_limbs: u64 = b58_bytes_to_limbs(input, leading_zeros, mut limbs)
+        return b58_emit_limbs_slice(leading_zeros, limbs, num_limbs, alpha, mut out)?
+    }
+
+    let max_limbs: u64 = (nz_len * 138u64 / 100u64 + 10u64) / 5u64 + 2u64
+    let limbs: Vec<u32> = Vec.filled<u32>(max_limbs, 0u32)
+    let num_limbs: u64 = b58_bytes_to_limbs(input, leading_zeros, mut limbs.slice_mut(0u64, max_limbs))
+    b58_emit_limbs_slice(leading_zeros, limbs.view_of(), num_limbs, alpha, mut out)?
+}
+
+/// Decode a Base58 string using the standard Bitcoin alphabet.
+pub fn decode(input: str) -> Vec<u8> fails { Base58Error } {
+    decode_with(input, Alphabet.BITCOIN)?
+}
+
+/// Decode a Base58 string using `alpha`.
+pub fn decode_with(input: str, alpha: Alphabet) -> Vec<u8> fails { Base58Error } {
+    let bytes: [u8] = input
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes.len)
+    let _ = decode_into(bytes, alpha, mut out)?
+    out
+}
+
+/// Decode Base58 ASCII bytes `input` (using `alpha`) and append decoded bytes directly into `out`.
+pub fn decode_into(input: [u8], alpha: Alphabet, mut out: Vec<u8>) -> u64 fails { Base58Error } {
+    let zero_ch: u8 = alpha.encode[0]
+    let leading_zeros: u64 = 0u64
+    while leading_zeros < input.len && input[leading_zeros] == zero_ch {
+        leading_zeros += 1u64
+    }
+    if leading_zeros == input.len {
+        let empty: [u32; 1] = [0u32; 1]
+        return b58_emit_decoded_vec(leading_zeros, empty, 0u64, mut out)
+    }
+
+    let nz_len: u64 = input.len - leading_zeros
+    if nz_len <= B58_STACK_DECODE_MAX_CHARS {
+        let limbs: [u32; 32] = [0u32; 32]
+        let num_limbs: u64 = b58_chars_to_limbs(input, leading_zeros, alpha, mut limbs)?
+        return b58_emit_decoded_vec(leading_zeros, limbs, num_limbs, mut out)
+    }
+
+    let max_limbs: u64 = (nz_len * 733u64 / 1000u64 + 8u64) / 4u64 + 2u64
+    let limbs: Vec<u32> = Vec.filled<u32>(max_limbs, 0u32)
+    let num_limbs: u64 = b58_chars_to_limbs(input, leading_zeros, alpha, mut limbs.slice_mut(0u64, max_limbs))?
+    b58_emit_decoded_vec(leading_zeros, limbs.view_of(), num_limbs, mut out)
+}
+
+/// Decode Base58 ASCII bytes `input` (using `alpha`) and append decoded bytes directly into `std.bytes.Bytes`.
+pub fn decode_into_bytes(input: [u8], alpha: Alphabet, mut out: std.bytes.Bytes) -> u64 fails { Base58Error } {
+    let zero_ch: u8 = alpha.encode[0]
+    let leading_zeros: u64 = 0u64
+    while leading_zeros < input.len && input[leading_zeros] == zero_ch {
+        leading_zeros += 1u64
+    }
+    if leading_zeros == input.len {
+        let empty: [u32; 1] = [0u32; 1]
+        return b58_emit_decoded_bytes(leading_zeros, empty, 0u64, mut out)
+    }
+
+    let nz_len: u64 = input.len - leading_zeros
+    if nz_len <= B58_STACK_DECODE_MAX_CHARS {
+        let limbs: [u32; 32] = [0u32; 32]
+        let num_limbs: u64 = b58_chars_to_limbs(input, leading_zeros, alpha, mut limbs)?
+        return b58_emit_decoded_bytes(leading_zeros, limbs, num_limbs, mut out)
+    }
+
+    let max_limbs: u64 = (nz_len * 733u64 / 1000u64 + 8u64) / 4u64 + 2u64
+    let limbs: Vec<u32> = Vec.filled<u32>(max_limbs, 0u32)
+    let num_limbs: u64 = b58_chars_to_limbs(input, leading_zeros, alpha, mut limbs.slice_mut(0u64, max_limbs))?
+    b58_emit_decoded_bytes(leading_zeros, limbs.view_of(), num_limbs, mut out)
+}
+
+/// Decode Base58 ASCII bytes `input` into a fixed output slice `out[0..written]` (zero heap allocations for `<= 170` non-zero chars).
+pub fn decode_into_slice(input: [u8], alpha: Alphabet, mut out: [u8]) -> u64 fails { Base58Error } {
+    let zero_ch: u8 = alpha.encode[0]
+    let leading_zeros: u64 = 0u64
+    while leading_zeros < input.len && input[leading_zeros] == zero_ch {
+        leading_zeros += 1u64
+    }
+    if leading_zeros == input.len {
+        let empty: [u32; 1] = [0u32; 1]
+        return b58_emit_decoded_slice(leading_zeros, empty, 0u64, mut out)?
+    }
+
+    let nz_len: u64 = input.len - leading_zeros
+    if nz_len <= B58_STACK_DECODE_MAX_CHARS {
+        let limbs: [u32; 32] = [0u32; 32]
+        let num_limbs: u64 = b58_chars_to_limbs(input, leading_zeros, alpha, mut limbs)?
+        return b58_emit_decoded_slice(leading_zeros, limbs, num_limbs, mut out)?
+    }
+
+    let max_limbs: u64 = (nz_len * 733u64 / 1000u64 + 8u64) / 4u64 + 2u64
+    let limbs: Vec<u32> = Vec.filled<u32>(max_limbs, 0u32)
+    let num_limbs: u64 = b58_chars_to_limbs(input, leading_zeros, alpha, mut limbs.slice_mut(0u64, max_limbs))?
+    b58_emit_decoded_slice(leading_zeros, limbs.view_of(), num_limbs, mut out)?
+}
+
+// --- Checksum helpers (double-SHA256 for Base58Check, single-SHA256 tail for CB58) ---
+
+/// Compute the 4-byte Base58Check checksum: first 4 bytes of `SHA256(SHA256(payload))`.
+@inline
+priv fn base58check_checksum(payload: [u8]) -> [u8; 4] {
+    let h1: [u8; 32] = std.crypto.sha256(payload)
+    let h2: [u8; 32] = std.crypto.sha256(h1)
+    [h2[0], h2[1], h2[2], h2[3]]
+}
+
+/// Compute the 4-byte Base58Check checksum over `version || payload` without extra copies.
+@inline
+priv fn base58check_checksum_version(version: u8, payload: [u8]) -> [u8; 4] {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let vb: [u8; 1] = [version]
+    h.update(vb)
+    h.update(payload)
+    let h1: [u8; 32] = h.finish()
+    let h2: [u8; 32] = std.crypto.sha256(h1)
+    [h2[0], h2[1], h2[2], h2[3]]
+}
+
+/// Compute the 4-byte Avalanche CB58 checksum: last 4 bytes (`[28..32]`) of `SHA256(payload)`.
+@inline
+priv fn cb58_checksum(payload: [u8]) -> [u8; 4] {
+    let h: [u8; 32] = std.crypto.sha256(payload)
+    [h[28], h[29], h[30], h[31]]
+}
+
+/// Compute the 4-byte Avalanche CB58 checksum over `version || payload`.
+@inline
+priv fn cb58_checksum_version(version: u8, payload: [u8]) -> [u8; 4] {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let vb: [u8; 1] = [version]
+    h.update(vb)
+    h.update(payload)
+    let d: [u8; 32] = h.finish()
+    [d[28], d[29], d[30], d[31]]
+}
+
+/// Helper to assemble `[version?] || input || checksum[4]` and encode into `Vec<u8>`.
+/// Uses a 128-byte stack buffer for payloads up to 123 bytes (zero temporary heap allocations).
+priv fn encode_checked_into_vec(
+    input: [u8],
+    version: Option<u8>,
+    checksum: [u8; 4],
+    alpha: Alphabet,
+    mut out: Vec<u8>,
+) -> u64 {
+    let ver_len: u64 = if version is .Some(_) { 1u64 } else { 0u64 }
+    let total: u64 = ver_len + input.len + CHECKSUM_LEN
+    if total <= 128u64 {
+        let tmp: [u8; 128] = [0u8; 128]
+        let pos: u64 = 0u64
+        if version is .Some(v) {
+            tmp[0] = v
+            pos = 1u64
+        }
+        for i in 0u64..input.len {
+            tmp[pos + i] = input[i]
+        }
+        pos += input.len
+        tmp[pos] = checksum[0]
+        tmp[pos + 1u64] = checksum[1]
+        tmp[pos + 2u64] = checksum[2]
+        tmp[pos + 3u64] = checksum[3]
+        return encode_into(tmp[0u64..total], alpha, mut out)
+    }
+
+    let tmp: Vec<u8> = Vec.with_capacity_u8(total)
+    if version is .Some(v) {
+        tmp.push(v)
+    }
+    tmp.push_bytes(input)
+    tmp.push_bytes(checksum)
+    encode_into(tmp.view_of(), alpha, mut out)
+}
+
+/// Helper to assemble `[version?] || input || checksum[4]` and encode into a fixed slice `[u8]`.
+priv fn encode_checked_into_slice(
+    input: [u8],
+    version: Option<u8>,
+    checksum: [u8; 4],
+    alpha: Alphabet,
+    mut out: [u8],
+) -> u64 fails { Base58Error } {
+    let ver_len: u64 = if version is .Some(_) { 1u64 } else { 0u64 }
+    let total: u64 = ver_len + input.len + CHECKSUM_LEN
+    if total <= 128u64 {
+        let tmp: [u8; 128] = [0u8; 128]
+        let pos: u64 = 0u64
+        if version is .Some(v) {
+            tmp[0] = v
+            pos = 1u64
+        }
+        for i in 0u64..input.len {
+            tmp[pos + i] = input[i]
+        }
+        pos += input.len
+        tmp[pos] = checksum[0]
+        tmp[pos + 1u64] = checksum[1]
+        tmp[pos + 2u64] = checksum[2]
+        tmp[pos + 3u64] = checksum[3]
+        return encode_into_slice(tmp[0u64..total], alpha, mut out)?
+    }
+
+    let tmp: Vec<u8> = Vec.with_capacity_u8(total)
+    if version is .Some(v) {
+        tmp.push(v)
+    }
+    tmp.push_bytes(input)
+    tmp.push_bytes(checksum)
+    encode_into_slice(tmp.view_of(), alpha, mut out)?
+}
+
+/// Verify trailing 4-byte checksum and optional leading version byte on a freshly decoded slice in `out[orig..orig + written]`.
+/// Restores `out` to `orig` on error, or truncates off the 4-byte checksum on success.
+priv fn verify_checked_tail(
+    mut out: Vec<u8>,
+    orig: u64,
+    written: u64,
+    is_cb58: bool,
+    expected_version: Option<u8>,
+) -> u64 fails { Base58Error } {
+    if written < CHECKSUM_LEN {
+        out.truncate(orig)
+        fail Base58Error.NoChecksum
+    }
+    let payload_len: u64 = written - CHECKSUM_LEN
+    let payload_end: u64 = orig + payload_len
+    let calc: [u8; 4] = if is_cb58 {
+        cb58_checksum(out.view_of()[orig..payload_end])
+    } else {
+        base58check_checksum(out.view_of()[orig..payload_end])
+    }
+    let view: [u8] = out.view_of()
+    let exp: [u8; 4] = [
+        view[payload_end],
+        view[payload_end + 1u64],
+        view[payload_end + 2u64],
+        view[payload_end + 3u64],
+    ]
+    if calc[0] != exp[0] || calc[1] != exp[1] || calc[2] != exp[2] || calc[3] != exp[3] {
+        out.truncate(orig)
+        fail Base58Error.InvalidChecksum { calculated: calc, expected: exp }
+    }
+    if expected_version is .Some(ev) {
+        if payload_len == 0u64 {
+            out.truncate(orig)
+            fail Base58Error.NoVersion
+        }
+        let ver: u8 = out.view_of()[orig]
+        if ver != ev {
+            out.truncate(orig)
+            fail Base58Error.InvalidVersion { version: ver, expected: ev }
+        }
+    }
+    out.truncate(payload_end)
+    payload_len
+}
+
+// --- Public Base58Check API ---
+
+/// Encode `input` with a 4-byte Base58Check double-SHA256 checksum using the Bitcoin alphabet.
+pub fn encode_check(input: [u8]) -> str {
+    encode_check_with(input, Alphabet.BITCOIN)
+}
+
+/// Encode `input` with a 4-byte Base58Check double-SHA256 checksum using `alpha`.
+pub fn encode_check_with(input: [u8], alpha: Alphabet) -> str {
+    let buf: Vec<u8> = Vec.with_capacity_u8(max_encoded_len(input.len + CHECKSUM_LEN))
+    let _ = encode_check_into(input, alpha, mut buf)
+    std.bytes.Bytes.from_vec(move buf).into_str() ?? ""
+}
+
+/// Append Base58Check-encoded ASCII bytes of `input` (using `alpha`) directly into `out`.
+pub fn encode_check_into(input: [u8], alpha: Alphabet, mut out: Vec<u8>) -> u64 {
+    let chk: [u8; 4] = base58check_checksum(input)
+    encode_checked_into_vec(input, .None, chk, alpha, mut out)
+}
+
+/// Write Base58Check-encoded ASCII bytes of `input` into a fixed output slice `out`.
+pub fn encode_check_into_slice(input: [u8], alpha: Alphabet, mut out: [u8]) -> u64 fails { Base58Error } {
+    let chk: [u8; 4] = base58check_checksum(input)
+    encode_checked_into_slice(input, .None, chk, alpha, mut out)?
+}
+
+/// Encode `version || input` with a 4-byte Base58Check double-SHA256 checksum using the Bitcoin alphabet.
+pub fn encode_check_version(version: u8, input: [u8]) -> str {
+    encode_check_version_with(version, input, Alphabet.BITCOIN)
+}
+
+/// Encode `version || input` with a 4-byte Base58Check double-SHA256 checksum using `alpha`.
+pub fn encode_check_version_with(version: u8, input: [u8], alpha: Alphabet) -> str {
+    let buf: Vec<u8> = Vec.with_capacity_u8(max_encoded_len(input.len + 1u64 + CHECKSUM_LEN))
+    let chk: [u8; 4] = base58check_checksum_version(version, input)
+    let _ = encode_checked_into_vec(input, .Some(version), chk, alpha, mut buf)
+    std.bytes.Bytes.from_vec(move buf).into_str() ?? ""
+}
+
+/// Write Base58Check-encoded `version || input` into a fixed output slice `out`.
+pub fn encode_check_version_into_slice(version: u8, input: [u8], alpha: Alphabet, mut out: [u8]) -> u64 fails { Base58Error } {
+    let chk: [u8; 4] = base58check_checksum_version(version, input)
+    encode_checked_into_slice(input, .Some(version), chk, alpha, mut out)?
+}
+
+/// Decode a Base58Check string (verifying its 4-byte double-SHA256 checksum) using the Bitcoin alphabet.
+pub fn decode_check(input: str) -> Vec<u8> fails { Base58Error } {
+    decode_check_with(input, Alphabet.BITCOIN)?
+}
+
+/// Decode a Base58Check string using `alpha`, stripping and validating the 4-byte double-SHA256 checksum.
+pub fn decode_check_with(input: str, alpha: Alphabet) -> Vec<u8> fails { Base58Error } {
+    let bytes: [u8] = input
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes.len)
+    let _ = decode_check_into(bytes, alpha, mut out)?
+    out
+}
+
+/// Decode Base58Check ASCII bytes `input` directly into `out`, stripping and validating the 4-byte checksum.
+pub fn decode_check_into(input: [u8], alpha: Alphabet, mut out: Vec<u8>) -> u64 fails { Base58Error } {
+    let orig: u64 = out.len()
+    let written: u64 = decode_into(input, alpha, mut out)?
+    verify_checked_tail(mut out, orig, written, false, .None)?
+}
+
+/// Decode a Base58Check string using the Bitcoin alphabet and verify its leading version byte matches `expected_version`.
+/// Returns the verified payload including the leading version byte (matching `bs58-rs` semantics).
+pub fn decode_check_version(input: str, expected_version: u8) -> Vec<u8> fails { Base58Error } {
+    decode_check_version_with(input, expected_version, Alphabet.BITCOIN)?
+}
+
+/// Decode a Base58Check string using `alpha` and verify its leading version byte matches `expected_version`.
+pub fn decode_check_version_with(input: str, expected_version: u8, alpha: Alphabet) -> Vec<u8> fails { Base58Error } {
+    let bytes: [u8] = input
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes.len)
+    let written: u64 = decode_into(bytes, alpha, mut out)?
+    let _ = verify_checked_tail(mut out, 0u64, written, false, .Some(expected_version))?
+    out
+}
+
+// --- Public CB58 (Avalanche single-SHA256 tail-4) API ---
+
+/// Encode `input` with an Avalanche CB58 checksum (last 4 bytes of single SHA-256).
+pub fn encode_cb58(input: [u8]) -> str {
+    encode_cb58_with(input, Alphabet.CB58)
+}
+
+/// Encode `input` with an Avalanche CB58 checksum using `alpha`.
+pub fn encode_cb58_with(input: [u8], alpha: Alphabet) -> str {
+    let buf: Vec<u8> = Vec.with_capacity_u8(max_encoded_len(input.len + CHECKSUM_LEN))
+    let chk: [u8; 4] = cb58_checksum(input)
+    let _ = encode_checked_into_vec(input, .None, chk, alpha, mut buf)
+    std.bytes.Bytes.from_vec(move buf).into_str() ?? ""
+}
+
+/// Encode `version || input` with an Avalanche CB58 checksum (last 4 bytes of single SHA-256).
+pub fn encode_cb58_version(version: u8, input: [u8]) -> str {
+    encode_cb58_version_with(version, input, Alphabet.CB58)
+}
+
+/// Encode `version || input` with an Avalanche CB58 checksum using `alpha`.
+pub fn encode_cb58_version_with(version: u8, input: [u8], alpha: Alphabet) -> str {
+    let buf: Vec<u8> = Vec.with_capacity_u8(max_encoded_len(input.len + 1u64 + CHECKSUM_LEN))
+    let chk: [u8; 4] = cb58_checksum_version(version, input)
+    let _ = encode_checked_into_vec(input, .Some(version), chk, alpha, mut buf)
+    std.bytes.Bytes.from_vec(move buf).into_str() ?? ""
+}
+
+/// Decode an Avalanche CB58 string, verifying and stripping its trailing 4-byte single-SHA256 checksum.
+pub fn decode_cb58(input: str) -> Vec<u8> fails { Base58Error } {
+    decode_cb58_with(input, Alphabet.CB58)?
+}
+
+/// Decode an Avalanche CB58 string using `alpha`.
+pub fn decode_cb58_with(input: str, alpha: Alphabet) -> Vec<u8> fails { Base58Error } {
+    let bytes: [u8] = input
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes.len)
+    let written: u64 = decode_into(bytes, alpha, mut out)?
+    let _ = verify_checked_tail(mut out, 0u64, written, true, .None)?
+    out
+}
+
+/// Decode an Avalanche CB58 string and verify its leading version byte matches `expected_version`.
+pub fn decode_cb58_version(input: str, expected_version: u8) -> Vec<u8> fails { Base58Error } {
+    decode_cb58_version_with(input, expected_version, Alphabet.CB58)?
+}
+
+/// Decode an Avalanche CB58 string using `alpha` and verify its leading version byte matches `expected_version`.
+pub fn decode_cb58_version_with(input: str, expected_version: u8, alpha: Alphabet) -> Vec<u8> fails { Base58Error } {
+    let bytes: [u8] = input
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes.len)
+    let written: u64 = decode_into(bytes, alpha, mut out)?
+    let _ = verify_checked_tail(mut out, 0u64, written, true, .Some(expected_version))?
+    out
+}

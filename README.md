@@ -1,0 +1,141 @@
+# base58_bech32
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/base58-bech32@v0.1.0 --name base58_bech32` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure Blood `v0.0.26` binary-to-text encoding toolkit covering **Base58 / Base58Check / CB58**, **Bech32 (BIP-173) / Bech32m (BIP-350) / SegWit (BIP-341 Taproot)** with **BCH syndrome error localization & recovery**, **Crockford Base32**, **Z-Base32**, **Z85 (ZeroMQ RFC 32)**, and **Ascii85 / Adobe85**.
+
+- **`caps: []` and `0 unsafe`** — 100% pure Blood, zero host capabilities, zero FFI, zero external dependencies (uses Blood's pure built-in `std.crypto.sha256`), compatible with native LLVM, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+- **Performance-first from day 1:**
+  - **Base58 chunked `2^32 <-> 58^5` limb engine:** processes 4 bytes per outer step and 5 Base58 digits per limb in `u64` (20× fewer inner-loop operations than byte-at-a-time conversion, zero division in the decode inner loop, direct big-endian emission with no reverse pass, and a 32-limb stack fast path with zero heap temporaries up to 112 raw bytes / 170 Base58 chars).
+  - **Branchless Bech32 `polymod`:** 32-entry `u32` generator LUT, streaming 8↔5 conversion directly into caller buffers with zero intermediate allocations.
+  - **O(1) 256-byte LUTs & verified `@budget(max_heap_allocs: 0)` hot paths** across Base58, Bech32 syndrome localization, and Z85.
+
+## Installation
+
+```sh
+blood pkg add github:Blood-Libs/base58-bech32@v0.1.0 --name base58_bech32
+```
+
+## Quick Start
+
+### Base58, Base58Check, and CB58
+
+```blood
+// Standard Bitcoin Base58
+let raw: [u8; 4] = [0x57u8, 0x2eu8, 0x47u8, 0x94u8]
+let encoded: str = base58_bech32.encode(raw)
+assert encoded == "3EFU7m"
+assert base58_bech32.decode(encoded)?.view_of() == raw
+
+// Ripple, Flickr, Monero, CB58, or validated custom alphabets
+let xrp_bytes: Vec<u8> = base58_bech32.decode_with("he11owor1d", base58_bech32.Alphabet.RIPPLE)?
+assert base58_bech32.encode_with(xrp_bytes.view_of(), base58_bech32.Alphabet.FLICKR) == "4DSSNaN1SC"
+
+// Base58Check (double-SHA256) with explicit version byte
+let payload: [u8; 7] = [0x60u8, 0x65u8, 0xe7u8, 0x9bu8, 0xbau8, 0x2fu8, 0x78u8]
+let checked: str = base58_bech32.encode_check_version(42u8, payload)
+assert checked == "oP8aA4HEEyFxxYhp"
+let decoded_v: Vec<u8> = base58_bech32.decode_check_version(checked, 42u8)?
+assert decoded_v.view_of()[0] == 42u8
+
+// Avalanche CB58 (single-SHA256 tail 4 bytes)
+assert base58_bech32.encode_cb58_version(42u8, payload) == "oP8aA4HEEyChXhM2"
+assert base58_bech32.decode_cb58("PWHVMzdR")?.view_of() == [0x2du8, 0x31u8]
+
+// Zero-allocation slice encoding/decoding (<= 112B / 170 chars)
+let out: [u8; 64] = [0u8; 64]
+let n: u64 = base58_bech32.encode_into_slice(raw, base58_bech32.Alphabet.BITCOIN, mut out)?
+assert n == 6u64
+```
+
+### Bech32, Bech32m, SegWit (Taproot), and BCH Error Correction
+
+```blood
+// Decode & re-encode a Bitcoin BIP-341 Taproot (SegWit v1, Bech32m) address
+let addr: str = "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0"
+let sw: base58_bech32.SegwitDecoded = base58_bech32.segwit_decode(addr)?
+assert sw.hrp == base58_bech32.Hrp.BC
+assert sw.version == 1u8
+assert sw.program.len() == 32u64
+assert base58_bech32.segwit_encode_v1(sw.hrp, sw.program.view_of())? == addr
+
+// Locate and automatically fix a single-character typo using BCH syndromes
+let typo: str = "bc1qar0srrr7xfkvy5l64qlydnw9re59gtzzwf5mdq"
+let .Some(loc) = base58_bech32.locate_errors(typo, .Bech32) else { assert false; return }
+assert loc.from_end == 20u64
+assert base58_bech32.suggest_fix_segwit(typo) == .Some("bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq")
+
+// Recover up to 3 errors when positions (erasures) are known
+let damaged: str = "bc1q9r0srrr7xfkvy5l64qlydnw9re59gtzzwf5mdx"
+let .Some(fixes) = base58_bech32.correct_erasures(damaged, .Bech32, [37u64, 0u64, 20u64]) else { assert false; return }
+assert fixes.len() == 3u64
+
+// Long Bech32 payloads (> 90 chars, e.g. BOLT11 Lightning invoices or Nostr identifiers)
+let lnbc: base58_bech32.Hrp = base58_bech32.Hrp.parse("lnbc2500u")?
+let long_s: str = base58_bech32.bech32_encode_unchecked_length(lnbc, [0x42u8; 200], .Bech32)?
+let long_dec: base58_bech32.Bech32Decoded = base58_bech32.bech32_decode_unchecked_length(long_s)?
+assert long_dec.data.len() == 200u64
+```
+
+### Crockford Base32, Z-Base32, Z85 (RFC 32), and Ascii85
+
+```blood
+// Crockford Base32 (case-insensitive, I/L -> 1, O -> 0, hyphens, mod-37 check)
+let cf: str = base58_bech32.crockford_encode_grouped("Hello, World!", 4u64)
+assert cf == "91JP-RV3F-5GG5-EVVJ-DHJ2-2"
+assert base58_bech32.crockford_decode("9iJp-rv3f-5gg5-evvj-dhj2-2")?.view_of() == "Hello, World!"
+let cf_chk: str = base58_bech32.crockford_encode_u64_check(36u64)
+assert cf_chk == "14U" && base58_bech32.crockford_decode_u64_check("i-4-u")? == 36u64
+
+// Z-Base32 (Zooko's human-oriented Base32)
+assert base58_bech32.zbase32_encode("hello") == "pb1sa5dx"
+assert base58_bech32.zbase32_decode("PB1SA5DX")?.view_of() == "hello"
+
+// Z85 (ZeroMQ RFC 32)
+let rfc_vec: [u8; 8] = [0x86u8, 0x4fu8, 0xd2u8, 0x6fu8, 0xb5u8, 0x59u8, 0xf7u8, 0x5bu8]
+assert base58_bech32.z85_encode(rfc_vec)? == "HelloWorld"
+assert base58_bech32.z85_decode("HelloWorld")?.view_of() == rfc_vec
+
+// Ascii85 / Adobe85 ('z' zero shortcut + <~ ... ~> framing)
+assert base58_bech32.ascii85_encode_framed([0u8, 0u8, 0u8, 0u8]) == "<~z~>"
+assert base58_bech32.ascii85_decode("<~z~>")?.view_of() == [0u8, 0u8, 0u8, 0u8]
+```
+
+## Architecture
+
+| File | Responsibility |
+|---|---|
+| `error.blood` | Typed `AlphabetError`, `Base58Error`, `Bech32Error`, `CodecError` with `.format()` diagnostics |
+| `base58.blood` | `Alphabet` (5 built-ins + custom), chunked `2^32 <-> 58^5` Base58, Base58Check, CB58 |
+| `bech32.blood` | `Hrp`, `Fe32` GF(32), branchless `polymod`, `convert_bits`, Bech32/Bech32m, SegWit, BCH error location & erasure recovery |
+| `extra_codecs.blood` | Crockford Base32 (bytes + `u64` + mod-37 check), Z-Base32, Z85 (RFC 32), Ascii85 / Adobe85 |
+
+## Parity Matrix vs Upstream Rust Crates
+
+| Feature | `Nullus157/bs58-rs` / `rust-bitcoin/rust-bech32` | `Blood-Libs/base58-bech32` | Notes |
+|---|---|---|---|
+| `caps: []`, `0 unsafe`, freestanding `wasm32` | `bs58-rs` uses `unsafe` for `&mut str` | **100% safe, `0 unsafe`, `caps: []`** | Zero external deps; native + VM + WASM32 |
+| Base58 alphabets (`BITCOIN`, `MONERO`, `RIPPLE`, `FLICKR`, `CB58`, custom) | Yes | Yes | 256-byte O(1) decode LUT + custom validation |
+| Base58 chunked `u32`/`u64` limb acceleration | Byte-at-a-time in `bs58-rs` | **Chunked `2^32 <-> 58^5` + 32-limb stack fast path** | 20× fewer inner iterations; zero decode division |
+| Base58Check (double-SHA256) & CB58 (single-SHA256 tail-4) | Optional Cargo features (`sha2` dep) | Built-in (`std.crypto.sha256`, 0 external deps) | Includes explicit version byte APIs |
+| Bech32 (BIP-173) & Bech32m (BIP-350) + `NoChecksum` | Yes | Yes | Branchless 32-entry LUT `polymod` |
+| `Hrp` (1..=83 ASCII `33..=126`, case-insensitive Eq/Ord/Hash) | 11-char default / 83-char behind `long-hrp` | **Full 83-char always enabled** | Built-in `Hrp.BC`, `Hrp.TB`, `Hrp.BCRT` |
+| Long payloads (`> 90` chars for BOLT11 / Nostr) | Yes | Yes | `bech32_encode_unchecked_length` / `bech32_decode_unchecked_length` |
+| SegWit v0 (Bech32, 20/32B) & v1..=16 (Bech32m, 2..=40B) | Yes | Yes | All BIP-173 & BIP-350 valid/invalid vectors pass |
+| BCH error localization, single-char fix, & up-to-3 erasures | `Corrector` (Berlekamp-Massey + Forney, GF(1024)) | **Syndrome algebra (`locate_errors`, `suggest_fix`, `suggest_fix_segwit`, `correct_erasures`)** | Zero-alloc single-error + out-of-alphabet erasure + witness-version repair + 3-erasure GF(32) solve |
+| Arbitrary custom BCH checksum polynomials (e.g. Codex32 / Descriptors) | Generic `Checksum` trait + `PrintImpl` | Not included in v0.1.0 | Focused on BIP-173/350 Bech32/Bech32m |
+| Crockford Base32 (`I`/`L`→`1`, `O`→`0`, hyphens, mod-37 check, `u64`) | Separate crates | Built-in | Both byte slices and `u64` integers |
+| Z-Base32 (Zooko) | Separate crate | Built-in | Case-insensitive, strict padding |
+| Z85 (ZeroMQ RFC 32) | Separate crate | Built-in | 256-byte LUT, `u32` overflow guard, zero-alloc slice API |
+| Ascii85 / Adobe85 (`z` shortcut, `<~ ... ~>` framing) | Separate crate | Built-in | Whitespace skipping, strict framing & overflow checks |
+
+## Limitations
+
+- Custom arbitrary-degree BCH checksum traits beyond Bech32/Bech32m (such as BIP-93 Codex32 or Bitcoin Core output descriptor 8-char checksums) are not exposed in `v0.1.0`.
+- `std.crypto.sha256` from Blood `v0.0.26` is marked pre-alpha/unaudited by the Blood toolchain; Base58Check/CB58 checksums are integrity checks (not cryptographic signatures), and all official `bs58-rs` Base58Check and CB58 vectors pass bit-for-bit.
+
+## License
+
+Licensed under the [MIT License](LICENSE). See [NOTICE.md](NOTICE.md) for upstream attribution and specification credits.

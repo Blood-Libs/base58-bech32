@@ -1,0 +1,157 @@
+/// Typed error definitions for Base58, Bech32/Bech32m/SegWit, and human-safe extra codecs.
+namespace base58_bech32
+
+/// Errors returned when constructing or validating a custom Base58 alphabet.
+@derive(Copy, Eq, Show)
+pub enum AlphabetError {
+    /// Alphabet length was not exactly 58 bytes.
+    InvalidLength { pub found: u64 },
+    /// Alphabet contained a non-ASCII byte (`>= 128`) at `index`.
+    NonAsciiCharacter { pub index: u64, pub byte: u8 },
+    /// Alphabet contained a duplicate ASCII byte at `first` and `second`.
+    DuplicateCharacter { pub byte: u8, pub first: u64, pub second: u64 },
+}
+
+/// Format an `AlphabetError` as a human-readable diagnostic message.
+pub fn AlphabetError.format(e: AlphabetError) -> str {
+    match e {
+        .InvalidLength { found } => "base58 alphabet must have 58 bytes, found ${found}",
+        .NonAsciiCharacter { index, byte } => "base58 alphabet contained non-ASCII byte ${byte} at index ${index}",
+        .DuplicateCharacter { byte, first, second } => "base58 alphabet contained duplicate byte ${byte} at indexes ${first} and ${second}",
+    }
+}
+
+/// Errors returned while encoding or decoding Base58, Base58Check, or CB58 data.
+@derive(Copy, Eq)
+pub enum Base58Error {
+    /// Caller-provided fixed output slice was too small for the result.
+    BufferTooSmall { pub needed: u64, pub available: u64 },
+    /// Encountered an ASCII byte not present in the configured Base58 alphabet.
+    InvalidCharacter { pub byte: u8, pub index: u64 },
+    /// Encountered a non-ASCII byte (`>= 128`) at byte offset `index`.
+    NonAsciiCharacter { pub index: u64 },
+    /// Decoded payload was shorter than the 4-byte checksum.
+    NoChecksum,
+    /// Decoded Base58Check/CB58 payload had no version byte before the 4-byte checksum.
+    NoVersion,
+    /// Calculated 4-byte checksum did not match the trailing checksum bytes.
+    InvalidChecksum { pub calculated: [u8; 4], pub expected: [u8; 4] },
+    /// Payload leading version byte did not match the expected version.
+    InvalidVersion { pub version: u8, pub expected: u8 },
+}
+
+impl std.Show for Base58Error {
+    fn show(e: Self, mut s: str) {
+        s.push(e.format())
+    }
+}
+
+/// Format a `Base58Error` as a human-readable diagnostic message.
+pub fn Base58Error.format(e: Base58Error) -> str {
+    match e {
+        .BufferTooSmall { needed, available } => "output buffer too small: needed ${needed} bytes, available ${available}",
+        .InvalidCharacter { byte, index } => "invalid base58 character byte ${byte} at offset ${index}",
+        .NonAsciiCharacter { index } => "non-ASCII byte in base58 input at offset ${index}",
+        .NoChecksum => "decoded base58 data is shorter than 4-byte checksum",
+        .NoVersion => "decoded base58check payload has no version byte",
+        .InvalidChecksum { calculated, expected } => "base58 checksum mismatch: calculated [${calculated[0]}, ${calculated[1]}, ${calculated[2]}, ${calculated[3]}], expected [${expected[0]}, ${expected[1]}, ${expected[2]}, ${expected[3]}]",
+        .InvalidVersion { version, expected } => "base58 version mismatch: found ${version}, expected ${expected}",
+    }
+}
+
+/// Errors returned while parsing, validating, encoding, or decoding Bech32, Bech32m, or SegWit strings.
+@derive(Copy, Eq, Show)
+pub enum Bech32Error {
+    /// Human-readable part was empty (must be 1..=83 characters).
+    EmptyHrp,
+    /// Human-readable part exceeded the BIP-173 maximum of 83 characters.
+    HrpTooLong { pub found: u64 },
+    /// Human-readable part contained a byte outside ASCII `33..=126`.
+    InvalidHrpByte { pub byte: u8, pub index: u64 },
+    /// Input mixed uppercase and lowercase ASCII letters.
+    MixedCase,
+    /// Input contained no `'1'` separator character.
+    MissingSeparator,
+    /// Data part contained a byte outside the Bech32 character set.
+    InvalidChar { pub byte: u8, pub index: u64 },
+    /// Encoded string exceeded the allowed maximum length (`90` for BIP-173/350/SegWit, `1023` for BCH code).
+    InvalidLength { pub found: u64, pub max: u64 },
+    /// Data part was shorter than the required 6-character checksum.
+    DataTooShort { pub found: u64 },
+    /// BCH checksum residue did not match the expected Bech32 or Bech32m constant.
+    InvalidChecksum { pub residue: u32 },
+    /// Value exceeded the 5-bit GF(32) range (`0..=31`).
+    InvalidFieldElement { pub value: u8 },
+    /// Invalid bit-width parameters passed to `convert_bits`.
+    InvalidBitWidth { pub from_bits: u8, pub to_bits: u8 },
+    /// Incomplete bit group had excessive zero padding (`>= from_bits` bits).
+    InvalidPadding,
+    /// Incomplete bit group had non-zero trailing padding bits.
+    NonZeroPadding,
+    /// SegWit data section had no witness version / payload after removing the checksum.
+    EmptyData,
+    /// SegWit witness version was outside `0..=16`.
+    InvalidWitnessVersion { pub version: u8 },
+    /// SegWit witness program length violated BIP-173 / BIP-350 rules.
+    InvalidWitnessProgramLength { pub version: u8, pub length: u64 },
+    /// SegWit HRP was not a standard Bitcoin network prefix (`bc` or `tb`).
+    InvalidSegwitHrp,
+    /// Caller-provided fixed output slice was too small.
+    BufferTooSmall { pub needed: u64, pub available: u64 },
+}
+
+/// Format a `Bech32Error` as a human-readable diagnostic message.
+pub fn Bech32Error.format(e: Bech32Error) -> str {
+    match e {
+        .EmptyHrp => "bech32 HRP must not be empty",
+        .HrpTooLong { found } => "bech32 HRP too long: found ${found} chars (max 83)",
+        .InvalidHrpByte { byte, index } => "invalid bech32 HRP byte ${byte} at offset ${index} (expected ASCII 33..=126)",
+        .MixedCase => "bech32 string must not mix uppercase and lowercase ASCII letters",
+        .MissingSeparator => "bech32 string missing '1' separator",
+        .InvalidChar { byte, index } => "invalid bech32 data character byte ${byte} at offset ${index}",
+        .InvalidLength { found, max } => "bech32 string length ${found} exceeds limit ${max}",
+        .DataTooShort { found } => "bech32 data part too short (${found} chars, minimum 6 for checksum)",
+        .InvalidChecksum { residue } => "invalid bech32 checksum (residue=${residue})",
+        .InvalidFieldElement { value } => "invalid GF(32) field element value ${value} (must be 0..=31)",
+        .InvalidBitWidth { from_bits, to_bits } => "invalid convert_bits widths: from=${from_bits}, to=${to_bits}",
+        .InvalidPadding => "invalid bit padding in convert_bits (excess trailing bits)",
+        .NonZeroPadding => "non-zero trailing padding bits in convert_bits",
+        .EmptyData => "segwit address has empty data section",
+        .InvalidWitnessVersion { version } => "invalid segwit witness version ${version} (must be 0..=16)",
+        .InvalidWitnessProgramLength { version, length } => "invalid segwit witness program length ${length} for version ${version}",
+        .InvalidSegwitHrp => "invalid segwit HRP (expected 'bc' or 'tb')",
+        .BufferTooSmall { needed, available } => "output buffer too small: needed ${needed} bytes, available ${available}",
+    }
+}
+
+/// Errors returned by Crockford Base32, Z-Base32, Z85 (RFC 32), and Ascii85/Adobe85 codecs.
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    /// Input length was incompatible with the codec block alignment or minimum length.
+    InvalidLength { pub found: u64 },
+    /// Encountered an unexpected character byte at offset `index`.
+    InvalidChar { pub byte: u8, pub index: u64 },
+    /// Trailing bits in a Base32 encoding were non-zero or formed an invalid trailing group.
+    InvalidPadding,
+    /// Checksum symbol (e.g. Crockford mod-37) did not match the decoded payload.
+    InvalidChecksum { pub expected: u8, pub found: u8 },
+    /// Decoded 5-char Base85/Z85 block or integer exceeded the 32-bit or 64-bit representable range.
+    Overflow { pub index: u64 },
+    /// Malformed `<~ ... ~>` Ascii85 framing delimiters.
+    InvalidFraming,
+    /// Caller-provided fixed output slice was too small.
+    BufferTooSmall { pub needed: u64, pub available: u64 },
+}
+
+/// Format a `CodecError` as a human-readable diagnostic message.
+pub fn CodecError.format(e: CodecError) -> str {
+    match e {
+        .InvalidLength { found } => "invalid codec input length ${found}",
+        .InvalidChar { byte, index } => "invalid codec character byte ${byte} at offset ${index}",
+        .InvalidPadding => "invalid trailing bit padding",
+        .InvalidChecksum { expected, found } => "checksum mismatch: expected ${expected}, found ${found}",
+        .Overflow { index } => "decoded value overflowed target integer width at offset ${index}",
+        .InvalidFraming => "invalid Ascii85 '<~ ... ~>' framing delimiters",
+        .BufferTooSmall { needed, available } => "output buffer too small: needed ${needed} bytes, available ${available}",
+    }
+}

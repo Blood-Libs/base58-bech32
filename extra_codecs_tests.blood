@@ -1,0 +1,239 @@
+/// Comprehensive unit tests for Crockford Base32, Z-Base32, Z85 (ZeroMQ RFC 32), and Ascii85/Adobe85.
+namespace base58_bech32
+
+// --- Crockford Base32 ---
+
+test "crockford: bytes encoding, case-insensitivity, I/L->1, O->0, hyphens, and strict padding" {
+    let empty: [u8; 0] = []
+    assert crockford_encode(empty) == ""
+    assert crockford_decode("")?.len() == 0u64
+
+    // RFC-style lengths 1..=5 bytes (exercising all tail remainder paths).
+    let hello: [u8] = "Hello, World!"
+    let enc: str = crockford_encode(hello)
+    assert enc == "91JPRV3F5GG5EVVJDHJ22"
+    assert crockford_decode(enc)?.view_of() == hello
+    // Lowercase + hyphens + ambiguous chars ('I'/'i'/'L'/'l' -> '1', 'O'/'o' -> '0').
+    assert crockford_decode("9iJp-rv3f-5gg5-evvj-dhj2-2")?.view_of() == hello
+    assert crockford_decode("9lJP-RV3F-5GG5-EVVJ-DHJ2-2")?.view_of() == hello
+
+    // Grouped encoding with hyphens.
+    assert crockford_encode_grouped(hello, 4u64) == "91JP-RV3F-5GG5-EVVJ-DHJ2-2"
+    assert crockford_encode_grouped(hello, 0u64) == enc
+    assert crockford_decode(crockford_encode_grouped(hello, 4u64))?.view_of() == hello
+
+    // 'O'/'o' -> '0' decoding.
+    assert crockford_decode("OO")?.view_of() == [0u8]
+    assert crockford_decode("oo")?.view_of() == [0u8]
+    assert crockford_encode([0u8]) == "00"
+
+    // 'U'/'u' rejected in data payload.
+    assert (try crockford_decode("0U")) is .Err(.InvalidChar { byte: 85u8, index: 1u64 })
+    assert (try crockford_decode("0u")) is .Err(.InvalidChar { byte: 117u8, index: 1u64 })
+
+    // Invalid symbol counts (mod 8 in {1, 3, 6}) rejected.
+    assert (try crockford_decode("0")) is .Err(.InvalidLength { found: 1u64 })
+    assert (try crockford_decode("000")) is .Err(.InvalidLength { found: 3u64 })
+    assert (try crockford_decode("000000")) is .Err(.InvalidLength { found: 6u64 })
+
+    // Non-zero trailing padding bits rejected.
+    assert (try crockford_decode("01")) is .Err(.InvalidPadding)
+}
+
+test "crockford: mod-37 check symbol (bytes & u64, including * ~ $ = U symbols)" {
+    // Exercise all 37 residues (0..36), specifically verifying 32='*', 33='~', 34='$', 35='=', 36='U'.
+    for r in 0u64..37u64 {
+        let s: str = crockford_encode_u64_check(r)
+        assert crockford_decode_u64_check(s)? == r
+
+        let b: [u8; 1] = [r.to_u8()]
+        let sb: str = crockford_encode_check(b)
+        assert crockford_decode_check(sb)?.view_of() == b
+    }
+
+    assert crockford_encode_u64_check(32u64) == "10*"
+    assert crockford_encode_u64_check(33u64) == "11~"
+    assert crockford_encode_u64_check(34u64) == "12$"
+    assert crockford_encode_u64_check(35u64) == "13="
+    assert crockford_encode_u64_check(36u64) == "14U"
+    assert crockford_decode_u64_check("14u")? == 36u64
+    assert crockford_decode_u64_check("i-4-u")? == 36u64
+
+    // u64 extremes: 0, 1234, u64::MAX.
+    assert crockford_encode_u64(0u64) == "0"
+    assert crockford_decode_u64("0")? == 0u64
+    assert crockford_encode_u64(1234u64) == "16J"
+    assert crockford_decode_u64("i6j")? == 1234u64
+    let max_s: str = crockford_encode_u64(std.u64.MAX)
+    assert max_s == "FZZZZZZZZZZZZ"
+    assert crockford_decode_u64(max_s)? == std.u64.MAX
+    let max_chk: str = crockford_encode_u64_check(std.u64.MAX)
+    assert crockford_decode_u64_check(max_chk)? == std.u64.MAX
+
+    // Overflow & invalid checksum errors.
+    assert (try crockford_decode_u64("G000000000000")) is .Err(.Overflow { .. })
+    assert (try crockford_decode_u64("")) is .Err(.InvalidLength { found: 0u64 })
+    assert (try crockford_decode_u64("---")) is .Err(.InvalidLength { found: 0u64 })
+    assert (try crockford_decode_u64_check("14=")) is .Err(.InvalidChecksum { expected: 36u8, found: 35u8 })
+
+    let payload: [u8] = "Crockford!"
+    let checked: str = crockford_encode_check(payload)
+    assert crockford_decode_check(checked)?.view_of() == payload
+    // Mutating check symbol fails InvalidChecksum.
+    let cb: [u8] = checked
+    let mutated: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cb.len)
+    for i in 0u64..(cb.len - 1u64) { mutated.push_byte(cb[i]) }
+    let bad_sym: u8 = if cb[cb.len - 1u64] == 48u8 { 49u8 } else { 48u8 }
+    mutated.push_byte(bad_sym)
+    assert (try crockford_decode_check(mutated.into_str()?)) is .Err(.InvalidChecksum { .. })
+}
+
+// --- Z-Base32 ---
+
+test "z-base-32: Zooko specification vectors, case-insensitivity, and invalid inputs" {
+    let empty: [u8; 0] = []
+    assert zbase32_encode(empty) == ""
+    assert zbase32_decode("")?.len() == 0u64
+
+    assert zbase32_encode([0x00u8]) == "yy"
+    assert zbase32_decode("YY")?.view_of() == [0x00u8]
+
+    assert zbase32_encode([0xf0u8, 0xbfu8, 0xc7u8]) == "6n9hq"
+    assert zbase32_decode("6N9HQ")?.view_of() == [0xf0u8, 0xbfu8, 0xc7u8]
+
+    assert zbase32_encode([0xd4u8, 0x7au8, 0x04u8]) == "4t7ye"
+    assert zbase32_decode("4t7ye")?.view_of() == [0xd4u8, 0x7au8, 0x04u8]
+
+    let hello: [u8] = "hello"
+    assert zbase32_encode(hello) == "pb1sa5dx"
+    assert zbase32_decode("PB1SA5DX")?.view_of() == hello
+
+    // Excluded characters ('0', 'l', 'v', '2') rejected.
+    assert (try zbase32_decode("y0")) is .Err(.InvalidChar { byte: 48u8, index: 1u64 })
+    assert (try zbase32_decode("yl")) is .Err(.InvalidChar { byte: 108u8, index: 1u64 })
+    assert (try zbase32_decode("yv")) is .Err(.InvalidChar { byte: 118u8, index: 1u64 })
+    assert (try zbase32_decode("y2")) is .Err(.InvalidChar { byte: 50u8, index: 1u64 })
+
+    // Invalid length & non-zero padding rejected.
+    assert (try zbase32_decode("y")) is .Err(.InvalidLength { found: 1u64 })
+    assert (try zbase32_decode("yb")) is .Err(.InvalidPadding)
+}
+
+// --- Z85 (ZeroMQ RFC 32) ---
+
+test "Z85 RFC 32: official HelloWorld vector, extremes, overflow, and invalid lengths/chars" {
+    let empty: [u8; 0] = []
+    assert z85_encode(empty)? == ""
+    assert z85_decode("")?.len() == 0u64
+
+    // Official RFC 32 test vector: 0x86 4F D2 6F B5 59 F7 5B <-> "HelloWorld".
+    let rfc_bytes: [u8; 8] = [0x86u8, 0x4fu8, 0xd2u8, 0x6fu8, 0xb5u8, 0x59u8, 0xf7u8, 0x5bu8]
+    assert z85_encode(rfc_bytes)? == "HelloWorld"
+    assert z85_decode("HelloWorld")?.view_of() == rfc_bytes
+
+    // Zero block & u32::MAX block.
+    assert z85_encode([0u8, 0u8, 0u8, 0u8])? == "00000"
+    assert z85_decode("00000")?.view_of() == [0u8, 0u8, 0u8, 0u8]
+    assert z85_encode([0xffu8, 0xffu8, 0xffu8, 0xffu8])? == "%nSc0"
+    assert z85_decode("%nSc0")?.view_of() == [0xffu8, 0xffu8, 0xffu8, 0xffu8]
+
+    // Overflow (> 2^32 - 1): "%nSc1" = 2^32, "#####" = 85^5 - 1.
+    assert (try z85_decode("%nSc1")) is .Err(.Overflow { index: 0u64 })
+    assert (try z85_decode("#####")) is .Err(.Overflow { index: 0u64 })
+    assert (try z85_decode("00000#####")) is .Err(.Overflow { index: 5u64 })
+
+    // Non-multiple of 4 on encode / non-multiple of 5 on decode rejected.
+    assert (try z85_encode([1u8, 2u8, 3u8])) is .Err(.InvalidLength { found: 3u64 })
+    assert (try z85_decode("HelloW")) is .Err(.InvalidLength { found: 6u64 })
+
+    // Invalid characters rejected (space, quotes, backslash, tilde).
+    assert (try z85_decode("Hell ")) is .Err(.InvalidChar { byte: 32u8, index: 4u64 })
+    assert (try z85_decode("Hell~")) is .Err(.InvalidChar { byte: 126u8, index: 4u64 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z85_zero_alloc_hotpath() -> bool {
+    let raw: [u8; 8] = [0x86u8, 0x4fu8, 0xd2u8, 0x6fu8, 0xb5u8, 0x59u8, 0xf7u8, 0x5bu8]
+    let enc: [u8; 10] = [0u8; 10]
+    let dec: [u8; 8] = [0u8; 8]
+    let r1: Result<u64, CodecError> = try z85_encode_into_slice(raw, mut enc)
+    let .Ok(n1) = r1 else { return false }
+    let r2: Result<u64, CodecError> = try z85_decode_into_slice(enc[0u64..n1], mut dec)
+    let .Ok(n2) = r2 else { return false }
+    n1 == 10u64 && n2 == 8u64 && dec == raw
+}
+
+test "Z85 RFC 32: zero heap allocations on encode_into_slice and decode_into_slice" {
+    assert z85_zero_alloc_hotpath()
+}
+
+// --- Ascii85 / Adobe85 ---
+
+test "Ascii85 / Adobe85: Leviathan official vector, z-shortcut, partial tails, whitespace, and framing" {
+    let empty: [u8; 0] = []
+    assert ascii85_encode(empty) == ""
+    assert ascii85_encode_framed(empty) == "<~~>"
+    assert ascii85_decode("")?.len() == 0u64
+    assert ascii85_decode("<~~>")?.len() == 0u64
+
+    // Official Wikipedia / Adobe PostScript Leviathan vector.
+    let leviathan: str = "Man is distinguished, not only by his reason, but by this singular passion from other animals, which is a lust of the mind, that by a perseverance of delight in the continued and indefatigable generation of knowledge, exceeds the short vehemence of any carnal pleasure."
+    let expected_framed: str = r#"<~9jqo^BlbD-BleB1DJ+*+F(f,q/0JhKF<GL>Cj@.4Gp$d7F!,L7@<6@)/0JDEF<G%<+EV:2F!,O<DJ+*.@<*K0@<6L(Df-\0Ec5e;DffZ(EZee.Bl.9pF"AGXBPCsi+DGm>@3BB/F*&OCAfu2/AKYi(DIb:@FD,*)+C]U=@3BN#EcYf8ATD3s@q?d$AftVqCh[NqF<G:8+EV:.+Cf>-FD5W8ARlolDIal(DId<j@<?3r@:F%a+D58'ATD4$Bl@l3De:,-DJs`8ARoFb/0JMK@qB4^F!,R<AKZ&-DfTqBG%G>uD.RTpAKYo'+CT/5+Cei#DII?(E,9)oF*2M7/c~>"#
+    let lev_bytes: [u8] = leviathan
+    assert ascii85_encode_framed(lev_bytes) == expected_framed
+    assert ascii85_decode(expected_framed)?.view_of() == lev_bytes
+
+    // 'z' shortcut for full 4-byte zero blocks, but NOT for partial zero tails (1..3 bytes).
+    assert ascii85_encode([0u8, 0u8, 0u8, 0u8]) == "z"
+    assert ascii85_encode([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) == "zz"
+    assert ascii85_decode("  <~ z \n\t z ~>  ")?.view_of() == [0u8; 8]
+    assert ascii85_encode([0u8]) == "!!"
+    assert ascii85_encode([0u8, 0u8]) == "!!!"
+    assert ascii85_encode([0u8, 0u8, 0u8]) == "!!!!"
+    assert ascii85_decode("!!")?.view_of() == [0u8]
+    assert ascii85_decode("!!!")?.view_of() == [0u8, 0u8]
+    assert ascii85_decode("!!!!")?.view_of() == [0u8, 0u8, 0u8]
+
+    // Max u32 = "s8W-!" valid; 2^32 = "s8W-\"" overflows.
+    assert ascii85_encode([0xffu8, 0xffu8, 0xffu8, 0xffu8]) == "s8W-!"
+    assert ascii85_decode("s8W-!")?.view_of() == [0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    assert (try ascii85_decode(r#"s8W-""#)) is .Err(.Overflow { index: 0u64 })
+    assert (try ascii85_decode("uuuuu")) is .Err(.Overflow { index: 0u64 })
+
+    // Framing and structural errors.
+    assert (try ascii85_decode("<~z")) is .Err(.InvalidFraming)
+    assert (try ascii85_decode("z~>")) is .Err(.InvalidFraming)
+    assert (try ascii85_decode("<~>")) is .Err(.InvalidFraming)
+    assert (try ascii85_decode("!z")) is .Err(.InvalidChar { byte: 122u8, index: 1u64 })
+    assert (try ascii85_decode("!")) is .Err(.InvalidLength { found: 1u64 })
+    assert (try ascii85_decode("vv")) is .Err(.InvalidChar { byte: 118u8, index: 0u64 })
+
+    // Error formatting is non-empty.
+    assert !CodecError.InvalidFraming.format().is_empty()
+    assert !CodecError.Overflow { index: 5u64 }.format().is_empty()
+}
+
+test "extra_codecs: append-into-buffer APIs preserve existing prefix across all 4 codecs" {
+    let raw: [u8; 4] = [0x86u8, 0x4fu8, 0xd2u8, 0x6fu8]
+    let out: Vec<u8> = [0x55u8]
+    let w_z85: u64 = z85_encode_into(raw, mut out)?
+    let exp_z85: [u8] = "Hello"
+    assert w_z85 == 5u64 && out.view_of()[0] == 0x55u8 && out.view_of()[1u64..6u64] == exp_z85
+
+    let dec_out: Vec<u8> = [0x99u8]
+    let w_dec: u64 = z85_decode_into(exp_z85, mut dec_out)?
+    assert w_dec == 4u64 && dec_out.view_of()[0] == 0x99u8 && dec_out.view_of()[1u64..5u64] == raw
+
+    let cf_out: Vec<u8> = [0x2au8]
+    let w_cf: u64 = crockford_encode_into(raw, mut cf_out)
+    assert w_cf == 7u64 && cf_out.view_of()[0] == 0x2au8
+
+    let zb_out: Vec<u8> = [0x3au8]
+    let w_zb: u64 = zbase32_encode_into(raw, mut zb_out)
+    assert w_zb == 7u64 && zb_out.view_of()[0] == 0x3au8
+
+    let a85_out: Vec<u8> = [0x4au8]
+    let w_a85: u64 = ascii85_encode_into([0u8, 0u8, 0u8, 0u8], true, mut a85_out)
+    let exp_a85: [u8] = "<~z~>"
+    assert w_a85 == 5u64 && a85_out.view_of()[0] == 0x4au8 && a85_out.view_of()[1u64..6u64] == exp_a85
+}
